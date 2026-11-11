@@ -104,8 +104,10 @@ are `pkgbuild` metadata carriers for the non-clearable `com.apple.provenance`; t
 land on disk at install time. <!-- generated, verify -->
 
 Installer UI comes from `macos/Resources/welcome.html` / `macos/Resources/conclusion.html` via the
-generated `_distribution.xml`: `customize="never"`, `hostArchitectures="arm64"`,
-minimum OS `26.0`. Editing installer copy means editing those two files.
+generated `_distribution.xml`: `customize="never"`, with `hostArchitectures` taken from the
+architecture of the staged `WetoMenuBar` executable, minimum OS `26.0`. SwiftPM builds a native
+binary, not a universal one: run `build.sh` on an Intel Mac for an x86_64 PKG and on Apple Silicon
+for an arm64 PKG. Editing installer copy means editing those two files.
 
 ## Linux artifacts
 

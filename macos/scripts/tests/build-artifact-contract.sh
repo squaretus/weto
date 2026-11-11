@@ -51,4 +51,18 @@ BUNDLED_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString
 [ "$BUNDLED_VERSION" = "$VERSION" ] \
     || fail "в бандле версия $BUNDLED_VERSION, а собирали $VERSION"
 
+# 5. Установщик разрешает ровно архитектуру исполняемого файла в payload.
+BUNDLED_EXECUTABLE="$(find "$WORK/pkg" -path '*/Weto.app/Contents/MacOS/WetoMenuBar' | head -1)"
+[ -n "$BUNDLED_EXECUTABLE" ] || fail "в payload нет WetoMenuBar"
+BUNDLED_ARCH="$(lipo -archs "$BUNDLED_EXECUTABLE")"
+case "$BUNDLED_ARCH" in
+    arm64|x86_64) ;;
+    *) fail "неподдерживаемая архитектура WetoMenuBar: $BUNDLED_ARCH" ;;
+esac
+
+DISTRIBUTION="$(find "$WORK/pkg" -name Distribution -type f | head -1)"
+[ -n "$DISTRIBUTION" ] || fail "в пакете нет Distribution"
+grep -Fq "hostArchitectures=\"$BUNDLED_ARCH\"" "$DISTRIBUTION" \
+    || fail "архитектура установщика не совпадает с WetoMenuBar ($BUNDLED_ARCH)"
+
 echo "✓ контракт релизной сборки соблюдён (версия $VERSION, дерево чистое)"

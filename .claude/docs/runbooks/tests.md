@@ -1,6 +1,6 @@
 # Tests
 
-How to run the two independent test layers of weto: XCTest suites via SwiftPM and shell contracts under `macos/scripts/tests/`. No Docker, no Makefile — everything runs directly on the host (macOS 26+, Apple Silicon).
+How to run the two independent test layers of weto: XCTest suites via SwiftPM and shell contracts under `macos/scripts/tests/`. No Docker, no Makefile — everything runs directly on the host (macOS 26+, Apple Silicon or Intel x86_64).
 
 ## Steps
 
@@ -99,6 +99,9 @@ What it asserts:
 - `macos/.build/release_build/Weto-<version>.pkg` exists.
 - `pkgutil --payload-files` contains no `docs/`.
 - `CFBundleShortVersionString` inside the payload's `Weto.app/Contents/Info.plist` equals the requested version (not just the file name).
+- The generated `Distribution` limits installation to the architecture of the staged
+  `WetoMenuBar` executable. A native x86_64 PKG is therefore built on Intel, and an arm64 PKG on
+  Apple Silicon.
 
 ### 4a. Terminal version: installer contract and CLI archives
 

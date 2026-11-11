@@ -6,7 +6,7 @@ macOS и Linux кода не делят — только данные: токе�
 `weto-guard`, `weto-update`) плюс адаптеры к Windows API и мост в `windows/crates`.
 
 ## Стек macOS
-- Swift 5.9 (tools-version 5.9), Swift Package Manager, target macOS 26.0+ (Apple Silicon).
+- Swift 5.9 (tools-version 5.9), Swift Package Manager, target macOS 26.0+ (Apple Silicon и Intel x86_64).
 - SwiftUI: `MenuBarExtra` со стилем `.window` плюс окно настроек в том же процессе.
   Отдельного GUI-таргета нет. VM-слой `@Observable @MainActor`, один `AppCoordinator`.
 - Системные API: route-сокет `PF_ROUTE` и `connect` UDP (кто выпускает трафик),
