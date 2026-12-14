@@ -85,6 +85,7 @@ fn the_status_of_a_protected_guard_reads_as_specified() {
          Выход:    203.0.113.28 · KZ, подтверждено freeipapi: KZ\n\
          Трафик:   wg0 (10.8.0.2)\n\
          VPN:      туннель wg0 — несёт трафик\n\
+         Сервисы:  geojs\n\
          Цели:     claude — запущено 2 (pid 4120, 4133)\n\
          \x20         codex — не запущено\n\
          Таймаут:  подтверждение ждётся 1 мин\n"
@@ -114,6 +115,8 @@ fn the_status_file_names_every_field_and_writes_null_for_nothing() {
         "targets",
         "pauseCeilingSeconds",
         "updateAvailable",
+        "ipServices",
+        "addressCheck",
     ] {
         assert!(json.get(key).is_some(), "нет ключа {key}");
     }

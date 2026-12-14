@@ -11,6 +11,7 @@ use std::time::Duration;
 use crate::diagnostics::StalenessCause;
 use crate::geo::GeoOutcome;
 use crate::ip::IpRange;
+use crate::ip_service::AddressGroup;
 use crate::network::{VpnAppStatus, VpnTunnelStatus};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +60,9 @@ pub enum UnprovenReason {
     GeoUnavailable(String),
     /// Резервный сервис назвал другой адрес: страна не проверена. Терпимости не получает.
     AddressChanged { observed: String },
+    /// Сервисы адреса назвали разные адреса: какой из них наш, неизвестно. Решением
+    /// `decide` не бывает — расхождение видно до ipinfo, и причину ставит охрана.
+    IpServicesDisagree { groups: Vec<AddressGroup> },
     /// ipinfo ответил, подтверждающие сервисы молчат. Safe без подтверждения не бывает.
     ConfirmationUnavailable,
     /// Прежний вердикт перестал описывать выход — сменилась сеть или его не было вовсе,

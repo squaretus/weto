@@ -101,10 +101,60 @@ impl NetworkSnapshotReading for FakeNetwork {
 
 // --- гео --------------------------------------------------------------------
 
+/// Выход, каким его видит мир: адрес, страна и жива ли сеть. Один на гео-пробу и на
+/// сервисы адреса — оба ходят в один и тот же интернет, и расходиться им нечем.
+#[derive(Clone)]
+pub struct Exit(Arc<Mutex<ExitState>>);
+
+struct ExitState {
+    address: String,
+    country: String,
+    /// Сети нет вовсе: молчат и ipinfo, и сервисы адреса.
+    dead: bool,
+}
+
+/// Адрес выхода по умолчанию — и у `FakeGeo` до появления сервисов адреса он был тем же.
+pub const DEFAULT_ADDRESS: &str = "203.0.113.7";
+
+impl Exit {
+    pub fn new() -> Exit {
+        Exit(Arc::new(Mutex::new(ExitState {
+            address: DEFAULT_ADDRESS.to_string(),
+            country: "NL".to_string(),
+            dead: false,
+        })))
+    }
+
+    fn address(&self) -> String {
+        self.0.lock().unwrap().address.clone()
+    }
+
+    fn country(&self) -> String {
+        self.0.lock().unwrap().country.clone()
+    }
+
+    fn is_dead(&self) -> bool {
+        self.0.lock().unwrap().dead
+    }
+}
+
+/// Адрес, под которым выход этой страны виден миру: у каждой страны свой, потому что
+/// страна у выхода меняется только вместе с адресом.
+fn address_of(country: &str) -> &'static str {
+    match country {
+        "NL" => DEFAULT_ADDRESS,
+        "KZ" => "203.0.113.177",
+        "RU" => "198.51.100.77",
+        _ => "198.51.100.200",
+    }
+}
+
 #[derive(Clone)]
 pub struct FakeGeo {
-    country: Arc<Mutex<String>>,
+    exit: Exit,
     calls: Arc<AtomicUsize>,
+    /// Подтверждающие сервисы молчат: чтение выходит неполным.
+    silent_confirmation: Arc<Mutex<bool>>,
     /// Адрес, который называет резервный сервис, когда ipinfo молчит.
     silent_ipinfo: Arc<Mutex<Option<String>>>,
     /// Молчат оба: ни адреса, ни страны.
@@ -117,15 +167,29 @@ pub struct FakeGeo {
 }
 
 impl FakeGeo {
-    pub fn safe() -> FakeGeo {
+    pub fn over(exit: Exit) -> FakeGeo {
         FakeGeo {
-            country: Arc::new(Mutex::new("NL".to_string())),
+            exit,
             calls: Arc::new(AtomicUsize::new(0)),
+            silent_confirmation: Arc::new(Mutex::new(false)),
             silent_ipinfo: Arc::new(Mutex::new(None)),
             silent_everything: Arc::new(Mutex::new(false)),
             held: Arc::new((Mutex::new(false), Condvar::new())),
             asked: Arc::new((Mutex::new(false), Condvar::new())),
         }
+    }
+
+    pub fn safe() -> FakeGeo {
+        FakeGeo::over(Exit::new())
+    }
+
+    /// Подтверждающие сервисы молчат — ipinfo ответил, а подтверждения нет.
+    pub fn confirmation_goes_silent(&self) {
+        *self.silent_confirmation.lock().unwrap() = true;
+    }
+
+    pub fn confirmation_answers_again(&self) {
+        *self.silent_confirmation.lock().unwrap() = false;
     }
 
     /// Следующий запрос повиснет внутри границы — как ipinfo на мёртвом канале.
@@ -154,8 +218,17 @@ impl FakeGeo {
         cv.notify_all();
     }
 
+    /// Выход теперь в этой стране — и под её адресом: страна меняется только вместе
+    /// с адресом, поэтому сервисы адреса это увидят.
     pub fn now_reports(&self, country: &str) {
-        *self.country.lock().unwrap() = country.to_string();
+        let mut exit = self.exit.0.lock().unwrap();
+        exit.country = country.to_string();
+        exit.address = address_of(country).to_string();
+    }
+
+    /// Выход сменил адрес, оставшись в той же стране.
+    pub fn moves_to_address(&self, address: &str) {
+        self.exit.0.lock().unwrap().address = address.to_string();
     }
 
     /// ipinfo молчит, а адрес называет резервный сервис — та самая форма отчёта,
@@ -164,14 +237,17 @@ impl FakeGeo {
         *self.silent_ipinfo.lock().unwrap() = Some(address_from_reference.to_string());
     }
 
-    /// Молчат все: адреса нет вовсе, вердикта нет — это `unproven`.
+    /// Молчат все: ни адреса, ни страны, сети нет — вердикта нет, это `unproven`.
     pub fn everything_goes_silent(&self) {
         *self.silent_everything.lock().unwrap() = true;
+        self.exit.0.lock().unwrap().dead = true;
     }
 
     pub fn everything_answers_again(&self) {
         *self.silent_everything.lock().unwrap() = false;
         *self.silent_ipinfo.lock().unwrap() = None;
+        *self.silent_confirmation.lock().unwrap() = false;
+        self.exit.0.lock().unwrap().dead = false;
     }
 
     pub fn call_count(&self) -> usize {
@@ -198,7 +274,8 @@ impl GeoProbing for FakeGeo {
             }
         }
 
-        let country = self.country.lock().unwrap().clone();
+        let country = self.exit.country();
+        let address = self.exit.address();
 
         if *self.silent_everything.lock().unwrap() {
             return GeoProbeReport {
@@ -224,8 +301,20 @@ impl GeoProbing for FakeGeo {
             };
         }
 
+        if *self.silent_confirmation.lock().unwrap() {
+            return GeoProbeReport {
+                ip: Some(address),
+                ipinfo: SourceOutcome::Answered(country),
+                confirmation: SourceOutcome::Failed(GeoFailure::RateLimited(429)),
+                confirm_source: None,
+                has_network_path: true,
+                checked_at: SystemTime::now(),
+                traces: Vec::new(),
+            };
+        }
+
         GeoProbeReport {
-            ip: Some("203.0.113.7".to_string()),
+            ip: Some(address),
             ipinfo: SourceOutcome::Answered(country.clone()),
             confirmation: SourceOutcome::Answered(country),
             confirm_source: Some(ConfirmSource::Freeipapi),
@@ -233,6 +322,122 @@ impl GeoProbing for FakeGeo {
             checked_at: SystemTime::now(),
             traces: Vec::new(),
         }
+    }
+}
+
+// --- сервисы адреса ----------------------------------------------------------
+
+/// Сервисы адреса: каждый называет адрес выхода, пока тест не скажет иначе.
+/// Спрашиваются ровно те сервисы, что передал охрана, — и их имена запоминаются.
+#[derive(Clone)]
+pub struct FakeIp {
+    exit: Exit,
+    calls: Arc<AtomicUsize>,
+    /// Что у сервиса вместо адреса выхода: `None` в значении — молчит.
+    overrides: Arc<Mutex<std::collections::HashMap<String, Option<String>>>>,
+    asked: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl FakeIp {
+    pub fn over(exit: Exit) -> FakeIp {
+        FakeIp {
+            exit,
+            calls: Arc::new(AtomicUsize::new(0)),
+            overrides: Arc::default(),
+            asked: Arc::default(),
+        }
+    }
+
+    /// Этот сервис называет другой адрес.
+    pub fn service_names(&self, name: &str, address: &str) {
+        self.overrides
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), Some(address.to_string()));
+    }
+
+    /// Этот сервис молчит.
+    pub fn service_is_silent(&self, name: &str) {
+        self.overrides
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), None);
+    }
+
+    /// Все сервисы адреса отвечают как обычно — про выход.
+    pub fn services_answer_again(&self) {
+        self.overrides.lock().unwrap().clear();
+    }
+
+    /// Сколько проверок адреса было.
+    pub fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    /// Кого спрашивали в последней проверке, по порядку списка.
+    pub fn last_asked(&self) -> Vec<String> {
+        self.asked
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl weto_sys::ip_check::IpChecking for FakeIp {
+    fn check(
+        &self,
+        services: &[weto_core::ip_service::IpService],
+    ) -> weto_core::ip_service::AddressCheck {
+        use weto_core::diagnostics::GeoServiceTrace;
+        use weto_core::ip_service::{AddressCheck, AddressFailure, ServiceAnswer};
+
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.asked
+            .lock()
+            .unwrap()
+            .push(services.iter().map(|s| s.name.clone()).collect());
+
+        let dead = self.exit.is_dead();
+        let overrides = self.overrides.lock().unwrap().clone();
+        let mut answers = Vec::new();
+        let mut traces = Vec::new();
+        for service in services {
+            let said = match overrides.get(&service.name) {
+                _ if dead => None,
+                Some(over) => over.clone(),
+                None => Some(self.exit.address()),
+            };
+            traces.push(GeoServiceTrace {
+                service: service.name.clone(),
+                url: service.url.clone(),
+                http_status: said.as_ref().map(|_| 200),
+                duration_milliseconds: Some(7),
+                body: said.clone(),
+                failure: said.is_none().then(|| "таймаут запроса".to_string()),
+                phases: None,
+                from_cache: false,
+                cache_age_seconds: None,
+            });
+            answers.push(ServiceAnswer {
+                name: service.name.clone(),
+                result: said.ok_or(AddressFailure::Network("таймаут запроса".to_string())),
+            });
+        }
+        AddressCheck {
+            answers,
+            traces,
+            checked_at: SystemTime::now(),
+        }
+    }
+
+    fn fetch(
+        &self,
+        _service: &weto_core::ip_service::IpService,
+        _secrets: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> weto_core::ip_service::ServiceReply {
+        unreachable!("охране одиночный запрос не нужен")
     }
 }
 
@@ -598,6 +803,12 @@ impl FakeSettings {
         change(&mut settings);
         settings.revision += 1;
     }
+
+    /// Правка мимо ревизии — как у потолка паузы и списка сервисов адреса:
+    /// вердикт она не обесценивает.
+    pub fn edit_untracked(&self, change: impl FnOnce(&mut Settings)) {
+        change(&mut self.0.lock().unwrap());
+    }
 }
 
 pub fn target(path: &str) -> Target {
@@ -807,6 +1018,8 @@ pub struct Harness {
     pub probes: QueuedProbes,
     pub network: FakeNetwork,
     pub geo: FakeGeo,
+    /// Сервисы адреса: плановая проверка ходит к ним, а не к ipinfo.
+    pub ip: FakeIp,
     pub settings: FakeSettings,
     pub world: World,
     pub reporter: RecordingReporter,
@@ -971,7 +1184,9 @@ fn build_over(
     ledger_path: std::path::PathBuf,
 ) -> Harness {
     let network = FakeNetwork::healthy_tunnel();
-    let geo = FakeGeo::safe();
+    let exit = Exit::new();
+    let geo = FakeGeo::over(exit.clone());
+    let ip = FakeIp::over(exit);
     let reporter = RecordingReporter::default();
     let checks = RecordingChecks::default();
 
@@ -995,6 +1210,7 @@ fn build_over(
             Box::new(checks.clone()),
             Box::new(resolver.clone()),
         )
+        .with_ip_checker(Box::new(ip.clone()))
         .with_coalesce_window(window)
         .with_probes(Box::new(probes.clone()))
         .with_returns(Box::new(returns.clone()))
@@ -1006,6 +1222,7 @@ fn build_over(
         probes,
         network,
         geo,
+        ip,
         settings,
         world,
         reporter,

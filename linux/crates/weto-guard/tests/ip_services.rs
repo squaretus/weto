@@ -1,0 +1,535 @@
+//! Сервисы адреса в охране: плановая проверка спрашивает только их, а ipinfo
+//! со страной — когда адрес новый или чтение неполное.
+//!
+//! Каждый тест — строка таблицы действий из спецификации: исход проверки адреса,
+//! что делают цели и ходит ли охрана в ipinfo.
+
+mod harness;
+
+use harness::{harness, Harness};
+use weto_core::check::{CheckOutcome, CheckTrigger};
+use weto_core::guard_machine::{GuardAction, GuardPhase};
+use weto_core::ip_service::{AddressGroup, IpService};
+use weto_core::policy::{UnprovenReason, UnsafeEvidence};
+use weto_sys::process_signaler::ProcessSignal;
+
+const SAME: &str = "203.0.113.7";
+
+fn is_protected(phase: &GuardPhase) -> bool {
+    matches!(phase, GuardPhase::Protected(_))
+}
+
+/// Охрана на страже, адрес выхода проверен полной пробой.
+fn guarded() -> Harness {
+    let h = harness();
+    assert!(is_protected(&h.guarded()));
+    assert_eq!(
+        h.geo.call_count(),
+        1,
+        "холодный старт спросил ipinfo один раз"
+    );
+    h
+}
+
+fn extra_service(name: &str) -> IpService {
+    IpService {
+        id: String::new(),
+        name: name.to_string(),
+        url: format!("https://{name}.example.com/ip"),
+        json_field: None,
+        headers: Vec::new(),
+        enabled: true,
+        builtin: false,
+    }
+}
+
+/// Три сервиса: geojs, myip, ifconfig. Правка мимо ревизии — как из окна.
+fn three_services() -> Harness {
+    let h = harness();
+    h.settings.edit_untracked(|s| {
+        s.add_ip_service(extra_service("myip")).unwrap();
+        s.add_ip_service(extra_service("ifconfig")).unwrap();
+    });
+    assert!(is_protected(&h.guarded()));
+    h
+}
+
+// --- согласие, адрес тот же ---------------------------------------------------
+
+/// Плановая проверка и кнопка при неизменном адресе спрашивают только сервисы
+/// адреса: ipinfo не зовётся, цели не трогаются.
+#[test]
+fn an_unchanged_address_is_checked_without_asking_ipinfo() {
+    let h = guarded();
+    let asked_before = h.ip.call_count();
+
+    let phase = h.probe_now();
+
+    assert!(is_protected(&phase), "{phase:?}");
+    assert_eq!(h.ip.call_count(), asked_before + 1, "сервис адреса спрошен");
+    assert_eq!(h.geo.call_count(), 1, "ipinfo не зовётся");
+    assert!(h.world.signals().is_empty(), "{:?}", h.world.signals());
+}
+
+/// Холодный старт: проверка адреса идёт первой, а страна — у ipinfo.
+#[test]
+fn a_cold_start_checks_the_address_and_then_asks_ipinfo() {
+    let h = harness();
+
+    h.controller.tick();
+    let phase = h.settle();
+
+    assert!(is_protected(&phase), "{phase:?}");
+    assert_eq!(h.ip.call_count(), 1);
+    assert_eq!(h.geo.call_count(), 1);
+}
+
+/// Выход сменил интерфейс, а адрес тот же: цели встают сразу, как раньше, затем
+/// проверка адреса возвращает их — без ipinfo, и зелёным «На страже», не «Помехами».
+#[test]
+fn the_same_address_after_a_path_change_resumes_the_targets_without_ipinfo() {
+    let h = guarded();
+
+    h.network.tunnel_goes_down();
+    let waiting = h.controller.tick();
+    assert!(
+        matches!(
+            waiting,
+            GuardPhase::Paused {
+                reason: UnprovenReason::ExitNotVerified(_),
+                ..
+            }
+        ),
+        "{waiting:?}"
+    );
+    assert_eq!(h.world.signalled(ProcessSignal::Stop), vec![42]);
+
+    let phase = h.settle();
+
+    assert!(is_protected(&phase), "{phase:?}");
+    assert_eq!(h.world.signalled(ProcessSignal::Resume), vec![42]);
+    assert_eq!(h.geo.call_count(), 1, "ipinfo не звали: адрес тот же");
+    assert!(
+        h.controller.snapshot().report.is_some(),
+        "страна из запомненного чтения остаётся на экране"
+    );
+}
+
+/// Чтение переехало на новый отпечаток: следующий такт потерю заново не объявляет.
+#[test]
+fn the_carried_reading_belongs_to_the_new_path() {
+    let h = guarded();
+    h.network.tunnel_goes_down();
+    h.tick();
+    h.world.forget_signals();
+
+    let phase = h.tick();
+
+    assert!(is_protected(&phase), "{phase:?}");
+    assert!(h.world.signalled(ProcessSignal::Stop).is_empty());
+    assert_eq!(h.geo.call_count(), 1);
+}
+
+// --- согласие, адрес другой --------------------------------------------------
+
+/// Новый адрес: пауза «Адрес сменился на X, страна не проверена», затем полная
+/// проба с поводом `addressChanged`, и её ответ решает.
+#[test]
+fn a_new_address_pauses_and_then_the_full_probe_decides() {
+    let h = guarded();
+
+    h.geo.now_reports("KZ");
+    let phase = h.probe_now();
+
+    assert!(is_protected(&phase), "{phase:?}");
+    assert_eq!(
+        h.geo.call_count(),
+        2,
+        "новому адресу нужна страна от ipinfo"
+    );
+    assert_eq!(h.world.signalled(ProcessSignal::Stop), vec![42]);
+    assert_eq!(h.world.signalled(ProcessSignal::Resume), vec![42]);
+    assert_eq!(
+        h.reporter.recorded().paused[0].reason,
+        "Адрес сменился на 203.0.113.177, страна не проверена"
+    );
+
+    let triggers: Vec<CheckTrigger> = h.checks.events().iter().map(|c| c.trigger).collect();
+    assert!(
+        triggers.contains(&CheckTrigger::AddressChanged),
+        "полная проба, начатая сменой адреса, пишется с новым поводом: {triggers:?}"
+    );
+}
+
+#[test]
+fn a_new_address_in_a_blocked_country_ends_in_termination_after_the_pause() {
+    let h = guarded();
+
+    h.geo.now_reports("RU");
+    let phase = h.probe_now();
+
+    assert!(
+        matches!(
+            &phase,
+            GuardPhase::Danger(UnsafeEvidence::BlockedCountry { code, .. }) if code == "RU"
+        ),
+        "{phase:?}"
+    );
+    assert_eq!(h.world.signalled(ProcessSignal::Stop), vec![42]);
+    assert_eq!(h.world.signalled(ProcessSignal::Kill), vec![42]);
+}
+
+/// Пока цели стоят, а ipinfo молчит, они остаются стоять: страны для нового адреса нет.
+#[test]
+fn a_new_address_with_a_silent_ipinfo_keeps_the_targets_paused() {
+    let h = guarded();
+
+    h.geo.moves_to_address("198.51.100.231");
+    h.geo.ipinfo_goes_silent("198.51.100.231");
+    let phase = h.probe_now();
+
+    assert!(
+        matches!(
+            phase,
+            GuardPhase::Paused {
+                reason: UnprovenReason::AddressChanged { .. },
+                ..
+            }
+        ),
+        "{phase:?}"
+    );
+    assert!(h.world.signalled(ProcessSignal::Kill).is_empty());
+}
+
+// --- расхождение -------------------------------------------------------------
+
+/// Пример владельца: выбрано четыре сервиса… здесь три, но суть та же — один назвал
+/// другой адрес. Пауза с причиной `ipServicesDisagree`, ipinfo не зовётся.
+#[test]
+fn services_that_disagree_pause_the_targets_and_ipinfo_is_not_asked() {
+    let h = three_services();
+
+    h.ip.service_names("ifconfig", "198.51.100.7");
+    let phase = h.probe_now();
+
+    let GuardPhase::Paused { reason, .. } = &phase else {
+        panic!("{phase:?}");
+    };
+    assert_eq!(
+        reason,
+        &UnprovenReason::IpServicesDisagree {
+            groups: vec![
+                AddressGroup {
+                    address: SAME.to_string(),
+                    services: vec!["geojs".to_string(), "myip".to_string()],
+                },
+                AddressGroup {
+                    address: "198.51.100.7".to_string(),
+                    services: vec!["ifconfig".to_string()],
+                },
+            ]
+        }
+    );
+    assert_eq!(
+        reason.display_text(),
+        "Сервисы адреса разошлись: geojs, myip — 203.0.113.7; ifconfig — 198.51.100.7"
+    );
+    assert_eq!(h.world.signalled(ProcessSignal::Stop), vec![42]);
+    assert_eq!(h.geo.call_count(), 1, "полной пробы нет");
+
+    // Повтор каждые пять секунд — и снова без ipinfo.
+    h.probe_now();
+    assert_eq!(h.geo.call_count(), 1);
+    assert!(h.world.signalled(ProcessSignal::Kill).is_empty());
+}
+
+/// Расхождение — неудача проверки с подробностью, а не рутина.
+#[test]
+fn a_disagreement_is_recorded_as_a_failed_check_with_the_groups() {
+    let h = three_services();
+
+    h.ip.service_names("ifconfig", "198.51.100.7");
+    h.probe_now();
+
+    let events = h.checks.events();
+    let failed = events
+        .iter()
+        .find(|c| c.trigger == CheckTrigger::Manual && c.outcome == CheckOutcome::Failed)
+        .expect("расхождение пишется как неудача");
+    assert_eq!(
+        failed.detail.as_deref(),
+        Some("Сервисы адреса разошлись: geojs, myip — 203.0.113.7; ifconfig — 198.51.100.7")
+    );
+    assert_eq!(failed.services.len(), 3, "трассы всех трёх сервисов");
+}
+
+/// Сервисы сошлись снова, адрес прежний — цели продолжают, ipinfo не нужен.
+#[test]
+fn services_agreeing_again_on_the_known_address_resume_the_targets() {
+    let h = three_services();
+    h.ip.service_names("ifconfig", "198.51.100.7");
+    h.probe_now();
+    assert_eq!(h.controller.phase().action(), GuardAction::Pause);
+
+    h.ip.services_answer_again();
+    let phase = h.probe_now();
+
+    assert!(is_protected(&phase), "{phase:?}");
+    assert_eq!(h.world.signalled(ProcessSignal::Resume), vec![42]);
+    assert_eq!(h.geo.call_count(), 1);
+}
+
+/// Пример владельца из спецификации: четыре сервиса, двое назвали один адрес,
+/// один — другой, один молчит: это расхождение, а не согласие двух из четырёх.
+#[test]
+fn four_selected_with_one_dissenter_and_one_silent_still_disagree() {
+    let h = harness();
+    h.settings.edit_untracked(|s| {
+        for name in ["myip", "ifconfig", "whoami"] {
+            s.add_ip_service(extra_service(name)).unwrap();
+        }
+    });
+    assert!(is_protected(&h.guarded()));
+
+    h.ip.service_names("ifconfig", "198.51.100.7");
+    h.ip.service_is_silent("whoami");
+    let phase = h.probe_now();
+
+    assert!(
+        matches!(
+            phase,
+            GuardPhase::Paused {
+                reason: UnprovenReason::IpServicesDisagree { .. },
+                ..
+            }
+        ),
+        "{phase:?}"
+    );
+}
+
+// --- недостаточно ------------------------------------------------------------
+
+/// Сервисы молчат, ipinfo назвал прежний адрес: «Помехи», цели работают.
+#[test]
+fn silent_services_with_ipinfo_naming_the_known_address_are_interference() {
+    let h = guarded();
+
+    h.ip.service_is_silent("geojs");
+    let phase = h.probe_now();
+
+    let GuardPhase::Interference { reading, .. } = &phase else {
+        panic!("{phase:?}");
+    };
+    assert_eq!(reading.ip, SAME);
+    assert_eq!(phase.action(), GuardAction::Run);
+    assert_eq!(
+        h.geo.call_count(),
+        2,
+        "недостаточно — адрес спрашивается у ipinfo"
+    );
+    assert!(h.world.signals().is_empty());
+
+    let explanation = weto_core::presentation::explanation(&phase);
+    assert_eq!(
+        explanation.evidence,
+        "Сервисы адреса не ответили, ipinfo назвал прежний адрес 203.0.113.7"
+    );
+    assert_eq!(
+        explanation.next,
+        "Адрес 203.0.113.7 доказанно тот же — жду ответа сервисов адреса"
+    );
+    let failed = h
+        .checks
+        .events()
+        .into_iter()
+        .find(|c| c.trigger == CheckTrigger::Manual && c.outcome == CheckOutcome::Failed)
+        .expect("недостаточно — неудача проверки");
+    assert!(failed.detail.is_some());
+}
+
+/// Пока сервисы молчат, ipinfo спрашивается на каждой проверке; вернулись — и снова
+/// зелёный, без ipinfo.
+#[test]
+fn services_coming_back_end_the_interference_without_asking_ipinfo() {
+    let h = guarded();
+    h.ip.service_is_silent("geojs");
+    h.probe_now();
+    h.probe_now();
+    assert_eq!(
+        h.geo.call_count(),
+        3,
+        "по запросу к ipinfo на каждую проверку"
+    );
+
+    h.ip.services_answer_again();
+    let phase = h.probe_now();
+
+    assert!(is_protected(&phase), "{phase:?}");
+    assert_eq!(h.geo.call_count(), 3);
+}
+
+/// Сервисы молчат, а ipinfo назвал другой адрес: его ответ решает как обычный.
+#[test]
+fn silent_services_with_ipinfo_naming_another_address_are_decided_by_ipinfo() {
+    let h = guarded();
+
+    h.ip.service_is_silent("geojs");
+    h.geo.now_reports("RU");
+    let phase = h.probe_now();
+
+    assert!(
+        matches!(
+            phase,
+            GuardPhase::Danger(UnsafeEvidence::BlockedCountry { .. })
+        ),
+        "{phase:?}"
+    );
+}
+
+/// Молчат и сервисы адреса, и ipinfo: ничего не доказано — пауза.
+#[test]
+fn silence_everywhere_pauses_the_targets() {
+    let h = guarded();
+
+    h.geo.everything_goes_silent();
+    let phase = h.probe_now();
+
+    assert!(
+        matches!(
+            phase,
+            GuardPhase::Paused {
+                reason: UnprovenReason::GeoUnavailable(_),
+                ..
+            }
+        ),
+        "{phase:?}"
+    );
+    assert_eq!(h.world.signalled(ProcessSignal::Stop), vec![42]);
+}
+
+// --- неполное чтение ---------------------------------------------------------
+
+/// Подтверждения нет — чтение неполное, и пока цели стоят, полная проба повторяется
+/// на каждой проверке: адрес тот же, но страна не доказана.
+#[test]
+fn an_incomplete_reading_repeats_the_full_probe_until_it_is_complete() {
+    let h = harness();
+    h.geo.confirmation_goes_silent();
+    let phase = h.tick();
+    assert!(
+        matches!(
+            phase,
+            GuardPhase::Paused {
+                reason: UnprovenReason::ConfirmationUnavailable,
+                ..
+            }
+        ),
+        "{phase:?}"
+    );
+    let probes = h.geo.call_count();
+
+    h.probe_now();
+    h.probe_now();
+    assert_eq!(
+        h.geo.call_count(),
+        probes + 2,
+        "полная проба на каждой проверке"
+    );
+    assert_eq!(h.controller.phase().action(), GuardAction::Pause);
+
+    h.geo.confirmation_answers_again();
+    let phase = h.probe_now();
+
+    assert!(is_protected(&phase), "{phase:?}");
+    assert_eq!(h.geo.call_count(), probes + 3);
+
+    h.probe_now();
+    assert_eq!(
+        h.geo.call_count(),
+        probes + 3,
+        "чтение полное — ipinfo больше не нужен"
+    );
+}
+
+// --- список сервисов ---------------------------------------------------------
+
+/// Спрашиваются ровно активные сервисы, в порядке списка настроек.
+#[test]
+fn only_the_active_services_are_asked() {
+    let h = harness();
+    h.settings.edit_untracked(|s| {
+        s.add_ip_service(extra_service("myip")).unwrap();
+        s.add_ip_service(extra_service("ifconfig")).unwrap();
+        s.set_ip_service_enabled("myip", false).unwrap();
+    });
+
+    h.probe_now();
+
+    assert_eq!(h.ip.last_asked(), vec!["geojs", "ifconfig"]);
+}
+
+/// Правка списка сервисов цели не трогает и вердикт не обесценивает: следующая
+/// проверка идёт уже по новому списку.
+#[test]
+fn editing_the_service_list_leaves_the_verdict_and_the_targets_alone() {
+    let h = guarded();
+
+    h.settings
+        .edit_untracked(|s| drop(s.add_ip_service(extra_service("myip")).unwrap()));
+    let quiet = h.tick();
+    assert!(is_protected(&quiet), "{quiet:?}");
+    assert!(h.world.signals().is_empty());
+    assert_eq!(
+        h.ip.call_count(),
+        1,
+        "расписание ещё не подошло, а вердикт свеж"
+    );
+
+    let phase = h.probe_now();
+
+    assert!(is_protected(&phase), "{phase:?}");
+    assert_eq!(h.ip.last_asked(), vec!["geojs", "myip"]);
+    assert_eq!(h.geo.call_count(), 1);
+}
+
+// --- что видит экран ---------------------------------------------------------
+
+/// Попап читает из снимка исход последней проверки адреса и время.
+#[test]
+fn the_snapshot_keeps_the_last_address_check_for_the_popup() {
+    use weto_core::ip_service::AddressOutcome;
+    let h = three_services();
+    h.ip.service_is_silent("ifconfig");
+
+    h.probe_now();
+
+    let snapshot = h.controller.snapshot();
+    let check = snapshot.address_check.expect("проверка адреса запомнена");
+    assert_eq!(check.outcome(), AddressOutcome::Agreed(SAME.to_string()));
+    assert_eq!(check.silent(), vec!["ifconfig".to_string()]);
+    assert!(
+        snapshot.report.is_some(),
+        "страна — из последней полной пробы"
+    );
+}
+
+// --- устаревший ответ --------------------------------------------------------
+
+/// Ответ проверки адреса, начатой при прежних настройках, не применяется.
+#[test]
+fn an_address_answer_that_outlived_the_settings_is_discarded_and_recorded() {
+    let h = guarded();
+
+    h.geo.now_reports("RU");
+    h.controller.probe_now();
+    h.settings
+        .edit(|s| s.blocked_countries.push("DE".to_string()));
+    h.settle();
+
+    assert!(h.world.signalled(ProcessSignal::Kill).is_empty());
+    assert!(h
+        .checks
+        .events()
+        .iter()
+        .any(|c| c.outcome == CheckOutcome::DiscardedSettingsChanged));
+}

@@ -213,30 +213,28 @@ fn an_unproven_answer_names_the_reason_of_the_waiting_pause() {
 /// тот же выход, через какой бы интерфейс он ни шёл. Вердикт переезжает
 /// на новый путь, поэтому следующий такт потерю заново не объявляет, а правка
 /// настроек после этого — правка одних настроек, а не смена сети.
+/// Адрес называют сервисы адреса, ipinfo при этом не зовётся вовсе.
 #[test]
-fn the_same_address_on_a_new_path_resumes_into_interference() {
+fn the_same_address_on_a_new_path_resumes_the_targets() {
     let h = harness();
     h.guarded();
+    let probes = h.geo.call_count();
 
-    h.geo.ipinfo_goes_silent("203.0.113.7");
     h.network.tunnel_goes_down();
     let phase = h.tick();
 
     assert!(
-        matches!(phase, GuardPhase::Interference { .. }),
+        matches!(phase, GuardPhase::Protected(_)),
         "адрес тот же — выход тот же: {phase:?}"
     );
     assert_eq!(h.world.signalled(ProcessSignal::Stop), vec![42]);
     assert_eq!(h.world.signalled(ProcessSignal::Resume), vec![42]);
+    assert_eq!(h.geo.call_count(), probes, "ipinfo не зовётся");
 
     // Следующий такт — тот, что снимает обязательство наблюдением; паузы в нём нет.
     h.world.forget_signals();
-    let probes = h.geo.call_count();
     let phase = h.tick();
-    assert!(
-        matches!(phase, GuardPhase::Interference { .. }),
-        "{phase:?}"
-    );
+    assert!(matches!(phase, GuardPhase::Protected(_)), "{phase:?}");
     assert!(
         h.world.signalled(ProcessSignal::Stop).is_empty(),
         "вердикт переехал на новый путь — второй паузы нет: {:?}",
@@ -258,12 +256,14 @@ fn the_same_address_on_a_new_path_resumes_into_interference() {
 }
 
 /// Другой адрес на новом пути — не тот же выход: пауза, ждавшая ответа,
-/// остаётся стоять, и причина у неё теперь настоящая.
+/// остаётся стоять, и причина у неё теперь настоящая: страны для нового адреса
+/// никто не назвал.
 #[test]
 fn a_new_address_on_a_new_path_keeps_the_targets_paused() {
     let h = harness();
     h.guarded();
 
+    h.geo.moves_to_address("198.51.100.231");
     h.geo.ipinfo_goes_silent("198.51.100.231");
     h.network.tunnel_goes_down();
     let phase = h.tick();
@@ -454,12 +454,12 @@ fn a_network_evidence_is_not_lifted_by_a_reassessment() {
 fn a_tunnel_that_went_down_invalidates_the_verdict() {
     let h = harness();
     h.tick();
-    let probes_before = h.geo.call_count();
+    let probes_before = h.ip.call_count();
 
     h.network.tunnel_goes_down();
     h.tick();
 
-    assert!(h.geo.call_count() > probes_before);
+    assert!(h.ip.call_count() > probes_before);
 }
 
 /// Правка настроек меняет ревизию, а значит обесценивает прежний вердикт.
@@ -467,14 +467,14 @@ fn a_tunnel_that_went_down_invalidates_the_verdict() {
 fn editing_the_settings_invalidates_the_verdict() {
     let h = harness();
     h.tick();
-    let calls_before = h.geo.call_count();
+    let calls_before = h.ip.call_count();
 
     h.settings
         .edit(|s| s.blocked_countries.push("DE".to_string()));
     h.tick();
 
     assert_eq!(
-        h.geo.call_count(),
+        h.ip.call_count(),
         calls_before + 1,
         "после правки настроек вердикт нужно получать заново"
     );
@@ -486,13 +486,13 @@ fn editing_the_settings_invalidates_the_verdict() {
 fn editing_the_whitelist_invalidates_the_verdict() {
     let h = harness();
     h.tick();
-    let calls_before = h.geo.call_count();
+    let calls_before = h.ip.call_count();
 
     h.settings
         .edit(|s| s.add_allowed_entry("NL").expect("запись валидна"));
     h.tick();
 
-    assert_eq!(h.geo.call_count(), calls_before + 1);
+    assert_eq!(h.ip.call_count(), calls_before + 1);
 }
 
 /// У подтверждающего сервиса лимит 60 запросов в минуту. Всплеск событий
@@ -502,14 +502,14 @@ fn editing_the_whitelist_invalidates_the_verdict() {
 fn a_burst_of_changes_does_not_become_a_burst_of_requests() {
     let h = harness_with_window(Duration::from_millis(300));
     h.guarded();
-    let calls_after_first = h.geo.call_count();
+    let calls_after_first = h.ip.call_count();
 
     h.settings
         .edit(|s| s.blocked_countries.push("DE".to_string()));
     let phase = h.tick();
 
     assert_eq!(
-        h.geo.call_count(),
+        h.ip.call_count(),
         calls_after_first,
         "второй запрос придержан окном"
     );
@@ -526,7 +526,7 @@ fn a_burst_of_changes_does_not_become_a_burst_of_requests() {
     std::thread::sleep(Duration::from_millis(350));
     h.tick();
     assert_eq!(
-        h.geo.call_count(),
+        h.ip.call_count(),
         calls_after_first + 1,
         "за пределами окна запрос обязан уйти"
     );
@@ -672,7 +672,7 @@ fn the_button_asks_the_network_even_when_the_verdict_is_local() {
     let h = harness();
     h.world.vpn_app_closes();
     h.tick();
-    let calls_before = h.geo.call_count();
+    let calls_before = h.ip.call_count();
 
     let phase = h.probe_now();
 
@@ -681,7 +681,7 @@ fn the_button_asks_the_network_even_when_the_verdict_is_local() {
         Some(&UnsafeEvidence::VpnAppNotRunning),
         "локальное основание применяется сразу, жизни целям кнопка не продлевает"
     );
-    assert_eq!(h.geo.call_count(), calls_before + 1);
+    assert_eq!(h.ip.call_count(), calls_before + 1);
     assert!(
         h.controller.snapshot().report.is_some(),
         "экран обязан показать страну, ради которой кнопку и нажали"
@@ -799,8 +799,8 @@ fn a_settled_verdict_does_not_probe_every_tick() {
     );
 }
 
-/// Молчание ipinfo — не повод трогать цели, если адрес доказанно тот же.
-/// Тот же адрес — та же страна, и это ответ, а не тишина: фаза «Помехи».
+/// Молчание ipinfo — не повод трогать цели, если адрес доказанно тот же: сервисы
+/// адреса его подтверждают, и ipinfo при неизменном адресе не спрашивается вовсе.
 #[test]
 fn silent_ipinfo_with_the_same_address_keeps_the_targets() {
     let h = harness();
@@ -809,10 +809,7 @@ fn silent_ipinfo_with_the_same_address_keeps_the_targets() {
     h.geo.ipinfo_goes_silent("203.0.113.7");
     let phase = h.probe_now();
 
-    assert!(
-        matches!(phase, GuardPhase::Interference { .. }),
-        "адрес тот же — перепроверять нечего: {phase:?}"
-    );
+    assert!(is_protected(&phase), "{phase:?}");
     assert_eq!(phase.action(), GuardAction::Run);
     assert!(h.world.signals().is_empty());
 }
@@ -824,6 +821,7 @@ fn silent_ipinfo_with_a_new_address_pauses() {
     let h = harness();
     assert!(is_protected(&h.guarded()));
 
+    h.geo.moves_to_address("198.51.100.231");
     h.geo.ipinfo_goes_silent("198.51.100.231");
     let phase = h.probe_now();
 
@@ -1095,7 +1093,9 @@ fn a_pass_runs_while_the_request_hangs() {
     h.controller.await_probe();
     assert_eq!(h.world.signalled(ProcessSignal::Kill), vec![42]);
 
-    // Запрос ушёл и висит — как ipinfo на мёртвом канале.
+    // Запрос ушёл и висит — как ipinfo на мёртвом канале. К ipinfo охрана идёт,
+    // только когда адрес новый, поэтому выход перед этим меняет адрес.
+    h.geo.moves_to_address("198.51.100.99");
     h.geo.holds_the_request();
     h.controller.probe_now();
     h.geo.wait_until_asked();

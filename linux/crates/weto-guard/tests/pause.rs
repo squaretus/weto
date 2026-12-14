@@ -754,9 +754,15 @@ fn a_target_relaunched_under_danger_is_killed_by_the_next_tick() {
 
     let recorded = s.reporter.recorded();
     assert_eq!(recorded.killed, vec![200, 201, 400]);
+    // Новый адрес сперва ставит цели на паузу (эпизод паузы описал 200 и 201, и шелл 100),
+    // и лишь потом ответ ipinfo приводит к завершению: старые записи не задваиваются.
+    assert_eq!(
+        recorded.paused.iter().map(|e| e.pid).collect::<Vec<_>>(),
+        vec![200, 201, 100]
+    );
     assert_eq!(
         recorded.recordable,
-        vec![200, 201, 400],
+        vec![400],
         "у запущенной под запретом цели своя запись, а старые не задваиваются"
     );
     assert!(

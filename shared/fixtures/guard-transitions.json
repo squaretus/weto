@@ -1,8 +1,12 @@
 {
-  "version": 3,
+  "version": 4,
   "about": [
     "Голден-фикстуры машины состояний охраны. Читают оба раннера:",
     "macos/Tests/WetoCoreTests/GuardMachineFixtureTests.swift и linux/crates/weto-core/tests/guard_transition_fixtures.rs.",
+    "",
+    "Версия 4: новая причина паузы ipServicesDisagree{groups: [{address, services}]} — сервисы адреса назвали",
+    "разные адреса; группы упорядочены по числу сервисов по убыванию, при равенстве — по первому появлению",
+    "в списке настроек. Решением политики она не бывает: причину ставит охрана, пока полной пробы нет.",
     "",
     "Версия 3: потеря вердикта по сети или холодный старт ставят цели на паузу сразу, до ответа пробы,",
     "с причиной exitNotVerified{cause}; потолок считается от неё. Ответ пробы причину уточняет, а safe возвращает цели.",
@@ -290,6 +294,15 @@
       "steps": [
         { "at": 0, "input": { "kind": "verdictLost", "cause": "networkChanged" }, "phase": { "kind": "paused", "reason": { "kind": "exitNotVerified", "cause": "networkChanged" } }, "effect": "pause" },
         { "at": 1, "input": { "kind": "verdict", "decision": { "kind": "kill", "evidence": { "kind": "blockedCountry", "code": "RU", "source": "ipinfo" } }, "geo": { "kind": "resolved" } }, "phase": { "kind": "danger", "evidence": { "kind": "blockedCountry", "code": "RU", "source": "ipinfo" } }, "effect": "terminate" }
+      ]
+    },
+    {
+      "name": "Сервисы адреса разошлись — пауза",
+      "ceilingSeconds": 60, "start": { "kind": "protected" },
+      "steps": [
+        { "at": 5, "input": { "kind": "verdict", "decision": { "kind": "unproven", "reason": { "kind": "ipServicesDisagree", "groups": [ { "address": "203.0.113.28", "services": ["geojs", "myip"] }, { "address": "198.51.100.7", "services": ["ifconfig"] } ] } }, "geo": { "kind": "unavailable", "detail": "сервисы адреса разошлись" } }, "phase": { "kind": "paused", "reason": { "kind": "ipServicesDisagree", "groups": [ { "address": "203.0.113.28", "services": ["geojs", "myip"] }, { "address": "198.51.100.7", "services": ["ifconfig"] } ] } }, "effect": "pause" },
+        { "at": 64, "input": { "kind": "tick" }, "phase": { "kind": "paused", "reason": { "kind": "ipServicesDisagree", "groups": [ { "address": "203.0.113.28", "services": ["geojs", "myip"] }, { "address": "198.51.100.7", "services": ["ifconfig"] } ] } }, "effect": "none" },
+        { "at": 65, "input": { "kind": "tick" }, "phase": { "kind": "danger", "evidence": { "kind": "pauseExpired" } }, "effect": "terminate" }
       ]
     }
   ]

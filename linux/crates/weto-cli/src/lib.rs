@@ -76,6 +76,10 @@ fn writes_storage(command: &Command) -> bool {
             | Command::TimeoutSet(_)
             | Command::TokenSet(_)
             | Command::TokenClear
+            | Command::IpServiceAdd(_)
+            | Command::IpServiceOn(_)
+            | Command::IpServiceOff(_)
+            | Command::IpServiceRemove(_)
     )
 }
 
@@ -123,6 +127,12 @@ pub fn execute(command: Command, ctx: &Context, io: &mut Io) -> i32 {
         Command::TokenSet(token) => commands::token_set(ctx, io, token.as_deref()),
         Command::TokenClear => commands::token_clear(ctx, io),
         Command::TokenShow => commands::token_show(ctx, io),
+        Command::IpServiceList => commands::ip_service_list(ctx, io),
+        Command::IpServiceAdd(service) => commands::ip_service_add(ctx, io, service),
+        Command::IpServiceTest(name) => commands::ip_service_test(ctx, io, &name),
+        Command::IpServiceOn(name) => commands::ip_service_enable(ctx, io, &name, true),
+        Command::IpServiceOff(name) => commands::ip_service_enable(ctx, io, &name, false),
+        Command::IpServiceRemove(name) => commands::ip_service_remove(ctx, io, &name),
         Command::ServiceInstall => commands::service_install(ctx, io),
         Command::ServiceUninstall => commands::service_uninstall(ctx, io),
         Command::ServiceStatus => commands::service_status(ctx, io),

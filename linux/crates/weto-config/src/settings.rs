@@ -4,6 +4,10 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use weto_core::ip::IpRange;
+use weto_core::ip_service::{
+    default_ip_services, new_service_id, IpService, BUILTIN_REMOVAL_TEXT, DUPLICATE_NAME_TEXT,
+    EMPTY_NAME_TEXT, INVALID_URL_TEXT, LAST_ACTIVE_TEXT,
+};
 use weto_core::pause_ceiling::PauseCeiling;
 use weto_core::policy::GuardConfig;
 use weto_core::process::{TargetKind, TargetRule};
@@ -37,6 +41,9 @@ pub struct Settings {
     /// правка затёрла бы их умолчаниями.
     #[serde(deserialize_with = "lenient_pause_ceiling")]
     pub pause_ceiling_seconds: u64,
+    /// Сервисы адреса. Ключа в старых настройках нет — тогда умолчание: один
+    /// встроенный geojs. Значения секретных заголовков здесь не хранятся.
+    pub ip_services: Vec<IpService>,
     /// Ревизия растёт на каждое сохранение: по ней охрана понимает, что прежний
     /// вердикт больше не свеж.
     pub revision: u64,
@@ -75,6 +82,7 @@ impl Default for Settings {
             targets: Vec::new(),
             theme: Theme::Dark,
             pause_ceiling_seconds: PauseCeiling::default().seconds(),
+            ip_services: default_ip_services(),
             revision: 0,
         }
     }
@@ -126,6 +134,23 @@ pub enum TargetEntryError {
     Duplicate,
     #[error("это выбранное VPN-приложение — охрана следит за ним, а не завершает его")]
     IsVpnApp,
+}
+
+/// Отказы при правке списка сервисов адреса. Тексты общие для платформ.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum IpServiceError {
+    #[error("{}", EMPTY_NAME_TEXT)]
+    EmptyName,
+    #[error("{}", INVALID_URL_TEXT)]
+    InvalidUrl,
+    #[error("{}", DUPLICATE_NAME_TEXT)]
+    DuplicateName,
+    #[error("{}", LAST_ACTIVE_TEXT)]
+    LastActive,
+    #[error("{}", BUILTIN_REMOVAL_TEXT)]
+    BuiltinRemoval,
+    #[error("Такого сервиса нет")]
+    Unknown,
 }
 
 /// Отказ в имени VPN-туннеля: имя интерфейса Linux — до 15 символов
@@ -273,6 +298,112 @@ impl Settings {
 
     pub fn remove_allowed_entry(&mut self, entry: &str) {
         self.remove_entry(entry, GeoListKind::Allowed)
+    }
+
+    // --- сервисы адреса ---
+
+    /// Сервис по имени (без учёта регистра) или по идентификатору.
+    pub fn ip_service(&self, name_or_id: &str) -> Option<&IpService> {
+        let lowered = name_or_id.to_lowercase();
+        self.ip_services
+            .iter()
+            .find(|service| service.id == name_or_id || service.name.to_lowercase() == lowered)
+    }
+
+    /// Активные сервисы. Список без активных — ручная правка файла: охрана
+    /// не может остаться без источника адреса, поэтому в дело идёт встроенный.
+    pub fn active_ip_services(&self) -> Vec<IpService> {
+        let active: Vec<IpService> = self
+            .ip_services
+            .iter()
+            .filter(|service| service.enabled)
+            .cloned()
+            .collect();
+        if active.is_empty() {
+            default_ip_services()
+        } else {
+            active
+        }
+    }
+
+    /// Добавляет сервис и возвращает его идентификатор. Встроенным добавленный
+    /// не бывает, а значение секретного заголовка в настройки не попадает:
+    /// `config.toml` читает любой процесс пользователя.
+    pub fn add_ip_service(&mut self, mut service: IpService) -> Result<String, IpServiceError> {
+        service.name = service.name.trim().to_string();
+        service.url = service.url.trim().to_string();
+        if service.name.is_empty() {
+            return Err(IpServiceError::EmptyName);
+        }
+        if !(service.url.starts_with("http://") || service.url.starts_with("https://")) {
+            return Err(IpServiceError::InvalidUrl);
+        }
+        let lowered = service.name.to_lowercase();
+        if self
+            .ip_services
+            .iter()
+            .any(|existing| existing.name.to_lowercase() == lowered)
+        {
+            return Err(IpServiceError::DuplicateName);
+        }
+
+        service.builtin = false;
+        if service.id.is_empty() || self.ip_services.iter().any(|s| s.id == service.id) {
+            service.id = new_service_id();
+        }
+        for header in &mut service.headers {
+            if header.secret {
+                header.value = None;
+            }
+        }
+        let id = service.id.clone();
+        self.ip_services.push(service);
+        Ok(id)
+    }
+
+    /// Включить или выключить. Выключить последний активный нельзя.
+    pub fn set_ip_service_enabled(
+        &mut self,
+        name_or_id: &str,
+        enabled: bool,
+    ) -> Result<(), IpServiceError> {
+        let id = self
+            .ip_service(name_or_id)
+            .map(|service| service.id.clone())
+            .ok_or(IpServiceError::Unknown)?;
+        if !enabled {
+            let others_active = self
+                .ip_services
+                .iter()
+                .any(|service| service.enabled && service.id != id);
+            if !others_active {
+                return Err(IpServiceError::LastActive);
+            }
+        }
+        if let Some(service) = self.ip_services.iter_mut().find(|s| s.id == id) {
+            service.enabled = enabled;
+        }
+        Ok(())
+    }
+
+    /// Удалить. Встроенный не удаляется; удалили так, что активных не осталось, —
+    /// встроенный включается.
+    pub fn remove_ip_service(&mut self, name_or_id: &str) -> Result<IpService, IpServiceError> {
+        let position = self
+            .ip_service(name_or_id)
+            .and_then(|found| self.ip_services.iter().position(|s| s.id == found.id))
+            .ok_or(IpServiceError::Unknown)?;
+        if self.ip_services[position].builtin {
+            return Err(IpServiceError::BuiltinRemoval);
+        }
+        let removed = self.ip_services.remove(position);
+        if !self.ip_services.iter().any(|service| service.enabled) {
+            match self.ip_services.iter_mut().find(|service| service.builtin) {
+                Some(builtin) => builtin.enabled = true,
+                None => self.ip_services.insert(0, IpService::builtin()),
+            }
+        }
+        Ok(removed)
     }
 
     /// Правила целей для матчера. Неразбираемые диапазоны отбрасываются молча:
