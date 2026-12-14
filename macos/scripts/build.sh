@@ -9,8 +9,13 @@ PKG_ID="com.weto.pkg"
 OUT=".build/release_build"
 HOST_ARCH="$(uname -m)"
 
+# Имя пакета по архитектуре. Apple Silicon — прежнее: уже выпущенные версии берут из релиза
+# первый ассет с суффиксом `.pkg`, а GitHub отдаёт ассеты по имени. Intel-пакет
+# `Weto-Intel-…` сортируется после него при любом порядке, `Weto-<версия>-x86_64.pkg` встал
+# бы раньше (`-` меньше `.`). Те же имена — в `WetoUpdate.assetNameTemplate(for:)`.
 case "$HOST_ARCH" in
-    arm64|x86_64) ;;
+    arm64) PKG_NAME="Weto-$VERSION.pkg" ;;
+    x86_64) PKG_NAME="Weto-Intel-$VERSION.pkg" ;;
     *)
         echo "✗ неподдерживаемая архитектура macOS: $HOST_ARCH" >&2
         exit 1
@@ -134,17 +139,9 @@ find "$ROOT" -print0 | xargs -0 xattr -c 2>/dev/null || true
 
 bash scripts/tests/launch-agent-contract.sh "$ROOT"
 
-# На Intel pkgbuild в macOS 26 не распознаёт x86_64-бандл как bundle component,
-# хотя сам бандл и подпись валидны. В этом случае payload не релокируем и без
-# component-plist; на Apple Silicon сохраняем явный контракт с Installer.
-if [ "$HOST_ARCH" = "arm64" ]; then
-    pkgbuild --root "$ROOT" --scripts "$SCRIPTS" --identifier "$PKG_ID" \
-             --version "$VERSION" --install-location "/" \
-             --component-plist "$OUT/_component.plist" "$OUT/_component.pkg"
-else
-    pkgbuild --root "$ROOT" --scripts "$SCRIPTS" --identifier "$PKG_ID" \
-             --version "$VERSION" --install-location "/" "$OUT/_component.pkg"
-fi
+pkgbuild --root "$ROOT" --scripts "$SCRIPTS" --identifier "$PKG_ID" \
+         --version "$VERSION" --install-location "/" \
+         --component-plist "$OUT/_component.plist" "$OUT/_component.pkg"
 
 # Страховки: обе прошлые поломки установки ловятся здесь, а не у пользователя.
 pkgutil --expand "$OUT/_component.pkg" "$OUT/_verify"
@@ -193,9 +190,9 @@ cp Resources/welcome.html Resources/conclusion.html "$OUT/_pkg-resources/"
 productbuild --distribution "$OUT/_distribution.xml" \
              --resources "$OUT/_pkg-resources" \
              --package-path "$OUT/" \
-             "$OUT/Weto-$VERSION.pkg"
+             "$OUT/$PKG_NAME"
 
 rm -rf "$OUT/_app" "$OUT/_pkg-root" "$OUT/_pkg-scripts" "$OUT/_pkg-resources" \
        "$OUT/_distribution.xml" "$OUT/_component.pkg" "$OUT/_component.plist"
 
-echo "✓ Готово: $OUT/Weto-$VERSION.pkg"
+echo "✓ Готово: $OUT/$PKG_NAME"

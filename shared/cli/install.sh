@@ -48,7 +48,7 @@ case "$SYSTEM/$MACHINE" in
     linux/x86_64 | linux/amd64) ARCH="x86_64" ;;
     linux/aarch64 | linux/arm64) ARCH="aarch64" ;;
     macos/arm64) ARCH="arm64" ;;
-    macos/x86_64) fail "на macOS weto работает только на Apple Silicon" ;;
+    macos/x86_64) ARCH="x86_64" ;;
     *) fail "архитектура $MACHINE не поддерживается" ;;
 esac
 

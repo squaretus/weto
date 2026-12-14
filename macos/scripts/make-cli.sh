@@ -3,9 +3,11 @@
 #
 # Запуск: macos/scripts/make-cli.sh [debug|release] [версия]   (по умолчанию release, dev)
 # Результат: macos/.build/cli/weto
-#            macos/.build/release_build/cli/weto-cli-<версия>-macos-arm64.tar.gz
+#            macos/.build/release_build/cli/weto-cli-<версия>-macos-<arm64|x86_64>.tar.gz
 #            (архив — только с версией: релизный workflow, установочный скрипт
-#            и `weto update` ищут его по этому точному имени; внутри один файл `weto`)
+#            и `weto update` ищут его по этому точному имени; внутри один файл `weto`.
+#            Архитектура — хоста сборки по `uname -m`: Apple Silicon и Intel
+#            собираются каждая на своей машине)
 #
 # Версия вшивается в бинарник секцией __TEXT,__info_plist: у одиночного
 # исполняемого файла нет бандла, а `Bundle.main.infoDictionary` читает именно
@@ -25,12 +27,21 @@ CONFIG="${1:-release}"
 VERSION="${2:-dev}"
 OUT=".build/cli"
 ARCHIVE_DIR=".build/release_build/cli"
+HOST_ARCH="$(uname -m)"
 
 case "$CONFIG" in
     release|debug) ;;
     *)
         echo "✗ конфигурация — debug или release, а не «${CONFIG}»" >&2
         exit 2
+        ;;
+esac
+
+case "$HOST_ARCH" in
+    arm64|x86_64) ;;
+    *)
+        echo "✗ неподдерживаемая архитектура macOS: $HOST_ARCH" >&2
+        exit 1
         ;;
 esac
 
@@ -72,14 +83,14 @@ if [ "$VERSION" = "dev" ]; then
     exit 0
 fi
 
-# Имя ассета называет arm64 — другой архитектуры в архиве быть не должно.
-if ! lipo -archs "$OUT/weto" | tr ' ' '\n' | grep -qx arm64; then
-    echo "✗ weto собран не под arm64 ($(lipo -archs "$OUT/weto")) — архив с таким именем был бы ложью" >&2
+# Имя ассета называет архитектуру хоста — другой архитектуры в архиве быть не должно.
+if [ "$(lipo -archs "$OUT/weto")" != "$HOST_ARCH" ]; then
+    echo "✗ weto собран не под $HOST_ARCH ($(lipo -archs "$OUT/weto")) — архив с таким именем был бы ложью" >&2
     exit 1
 fi
 
 mkdir -p "$ARCHIVE_DIR"
-ARCHIVE="$ARCHIVE_DIR/weto-cli-$VERSION-macos-arm64.tar.gz"
+ARCHIVE="$ARCHIVE_DIR/weto-cli-$VERSION-macos-$HOST_ARCH.tar.gz"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 cp "$OUT/weto" "$STAGE/weto"

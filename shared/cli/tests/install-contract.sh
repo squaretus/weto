@@ -18,6 +18,7 @@ case "$(uname -s)/$(uname -m)" in
     Linux/x86_64 | Linux/amd64) SUFFIX="-linux-x86_64.tar.gz" ;;
     Linux/aarch64 | Linux/arm64) SUFFIX="-linux-aarch64.tar.gz" ;;
     Darwin/arm64) SUFFIX="-macos-arm64.tar.gz" ;;
+    Darwin/x86_64) SUFFIX="-macos-x86_64.tar.gz" ;;
     *) echo "пропуск: $(uname -sm) установщиком не поддерживается"; exit 0 ;;
 esac
 
@@ -49,7 +50,11 @@ EOF
     printf 'not-a-real-archive' > "$dir/weto-cli-$version-other-arch.tar.gz"
     printf 'pkg' > "$dir/Weto-$version.pkg"
     rm -rf "$dir/stage"
-    (cd "$dir" && for file in *; do printf '%s  %s\n' "$(hash_of "$file")" "$file"; done > SHA256SUMS)
+    write_sums "$dir"
+}
+
+write_sums() {
+    (cd "$1" && rm -f SHA256SUMS && for file in *; do printf '%s  %s\n' "$(hash_of "$file")" "$file"; done > SHA256SUMS)
 }
 
 # «Последний релиз» — то же, что /latest/download на GitHub.
@@ -100,6 +105,31 @@ echo "Нет релиза — понятный отказ"
 if WETO_VERSION=9.9.9 run_installer > "$ROOT/out.txt" 2>&1; then STATUS=0; else STATUS=$?; fi
 check "установщик отказал" test "$STATUS" -ne 0
 check "сказано, чего нет" grep -q 'нет такого релиза' "$ROOT/out.txt"
+
+# Выбор архива по системе и архитектуре проверяется на любой машине: `uname` подменён,
+# а в релизе лежат архивы и Apple Silicon (негодный), и Intel (настоящий).
+echo "macOS на Intel берёт свой архив, а не архив Apple Silicon"
+mkdir -p "$ROOT/fakebin"
+cat > "$ROOT/fakebin/uname" <<'EOF'
+#!/bin/sh
+case "$1" in
+    -s) echo Darwin ;;
+    -m) echo x86_64 ;;
+    *) command -p uname "$@" ;;
+esac
+EOF
+chmod +x "$ROOT/fakebin/uname"
+REAL_SUFFIX="$SUFFIX"
+SUFFIX="-macos-x86_64.tar.gz"
+make_release 0.4.0
+SUFFIX="$REAL_SUFFIX"
+printf 'not-for-intel' > "$ROOT/releases/download/v0.4.0/weto-cli-0.4.0-macos-arm64.tar.gz"
+write_sums "$ROOT/releases/download/v0.4.0"
+: > "$ROOT/calls.log"
+if PATH="$ROOT/fakebin:$PATH" WETO_VERSION=0.4.0 WETO_NO_SERVICE=1 run_installer > "$ROOT/out.txt" 2>&1; then STATUS=0; else STATUS=$?; fi
+check "установка прошла" test "$STATUS" -eq 0
+check "скачан архив Intel" grep -q 'weto-cli-0.4.0-macos-x86_64.tar.gz' "$ROOT/out.txt"
+check "архив Apple Silicon не тронут" bash -c "! grep -q 'macos-arm64' '$ROOT/out.txt'"
 
 echo "Без root не начинает"
 if WETO_BASE_URL="file://$ROOT/releases" WETO_PREFIX="$ROOT/bin" bash "$INSTALLER" > "$ROOT/out.txt" 2>&1; then
