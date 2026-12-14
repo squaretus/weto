@@ -57,6 +57,15 @@ final class RotatingLogFile: @unchecked Sendable {
         guard descriptor >= 0 else { return }
         defer { close(descriptor) }
 
+        // Жёсткую ссылку O_NOFOLLOW не ловит: файл, у которого больше одного имени,
+        // чужой владелец или не обычный тип, — подставлен, и root в него не пишет.
+        var info = stat()
+        guard fstat(descriptor, &info) == 0,
+              info.st_mode & S_IFMT == S_IFREG,
+              info.st_nlink == 1,
+              info.st_uid == getuid()
+        else { return }
+
         fchmod(descriptor, 0o644)
         _ = line.withUnsafeBufferPointer { write(descriptor, $0.baseAddress, $0.count) }
     }

@@ -96,6 +96,17 @@ final class RotatingLogFileTests: XCTestCase {
         XCTAssertEqual(read(victim), "нетронуто")
     }
 
+    /// Жёсткую ссылку O_NOFOLLOW не ловит: файл с двумя именами считается подставленным.
+    func test_a_hard_link_in_place_of_the_log_is_not_written() throws {
+        let victim = directory + "/victim"
+        try "нетронуто".write(toFile: victim, atomically: true, encoding: .utf8)
+        try FileManager.default.linkItem(atPath: victim, toPath: path)
+
+        RotatingLogFile(path: path, maxBytes: 4096).append(level: "info", "запись")
+
+        XCTAssertEqual(read(victim), "нетронуто")
+    }
+
     func test_a_missing_directory_does_not_crash_the_daemon() {
         let log = RotatingLogFile(path: directory + "/нет/такого/helper.log", maxBytes: 100)
 
