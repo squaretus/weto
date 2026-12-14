@@ -399,7 +399,9 @@ unset WETO_LAUNCHCTL_PRINT_STATUS
 # Мусор вместо cdhash не закрепляется.
 reset_logs
 BEFORE_PIN="$(cat "$PIN")"
-if WETO_CDHASH='abc" or anchor apple' bash scripts/postinstall >/dev/null 2>&1; then
+if OUTPUT="$(WETO_CDHASH='abc" or anchor apple' bash -x scripts/postinstall 2>&1)"; then
+    printf '%s\n' "$OUTPUT" | tail -40 >&2
+    echo "--- codesign: $(cat "$WETO_CODESIGN_LOG")" >&2
     fail "postinstall принял мусор за cdhash"
 fi
 [ "$(cat "$PIN")" = "$BEFORE_PIN" ] || fail "мусор записан в закрепление"
