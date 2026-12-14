@@ -21,13 +21,19 @@ final class UpdateTests: XCTestCase {
 
     private func sums(for archive: Data, version: String = "0.3.0") -> String {
         "\(CLIUpdate.sha256Hex(Data("чужое".utf8)))  Weto-\(version).pkg\n"
-            + "\(CLIUpdate.sha256Hex(archive))  weto-cli-\(version)-macos-arm64.tar.gz\n"
+            + "\(CLIUpdate.sha256Hex(archive))  \(CLIUpdate.assetName(version: version))\n"
     }
 
     // MARK: - Разбор
 
     func test_the_asset_is_named_exactly() {
-        XCTAssertEqual(CLIUpdate.assetName(version: "0.3.0"), "weto-cli-0.3.0-macos-arm64.tar.gz")
+        XCTAssertEqual(CLIUpdate.assetName(version: "0.3.0", architecture: .arm64),
+                       "weto-cli-0.3.0-macos-arm64.tar.gz")
+        XCTAssertEqual(CLIUpdate.assetName(version: "0.3.0", architecture: .x86_64),
+                       "weto-cli-0.3.0-macos-x86_64.tar.gz")
+        XCTAssertEqual(CLIUpdate.assetName(version: "0.3.0"),
+                       CLIUpdate.assetName(version: "0.3.0", architecture: .current),
+                       "по умолчанию — архитектура этой сборки")
         XCTAssertEqual(CLIUpdate.latestReleaseURL.absoluteString,
                        "https://api.github.com/repos/squaretus/weto/releases/latest")
     }
@@ -75,7 +81,7 @@ final class UpdateTests: XCTestCase {
     /// Сравнение семантическое; сборка без версии сравнивать не берётся.
     func test_versions_compare_semantically_and_unknown_builds_refuse() {
         let release = CLIRelease(version: "0.10.0", assets: [
-            "weto-cli-0.10.0-macos-arm64.tar.gz": "https://github.com/x", "SHA256SUMS": "https://github.com/y",
+            CLIUpdate.assetName(version: "0.10.0"): "https://github.com/x", "SHA256SUMS": "https://github.com/y",
         ])
         XCTAssertEqual(try CLIUpdate.verdict(current: "0.9.0", release: release).get(),
                        .available(current: "0.9.0", release: release))
@@ -108,7 +114,7 @@ final class UpdateTests: XCTestCase {
 
         XCTAssertEqual(h.run("update"), ExitCode.failure)
         XCTAssertEqual(h.output.errors.last,
-                       "в релизе 1.15.0 нет файла weto-cli-1.15.0-macos-arm64.tar.gz — ничего не заменено")
+                       "в релизе 1.15.0 нет файла \(CLIUpdate.assetName(version: "1.15.0")) — ничего не заменено")
         XCTAssertTrue(h.replacer.replaced.isEmpty)
 
         var watch = UpdateWatch(startedAt: h.now)
@@ -197,7 +203,7 @@ final class UpdateTests: XCTestCase {
         XCTAssertTrue(h.replacer.replaced.isEmpty)
     }
 
-    private static let name = "weto-cli-0.3.0-macos-arm64.tar.gz"
+    private static let name = CLIUpdate.assetName(version: "0.3.0")
     private static let signaturePrefix = "Обновление не прошло проверку подписи: "
 
     /// Нет подписи, подпись не та, сумма не сошлась, ассета нет — отказ, ничего не заменено,
@@ -247,7 +253,7 @@ final class UpdateTests: XCTestCase {
 
     /// Подписанный список старого релиза не годится для нового: имя ассета строится из версии тега.
     func test_a_signed_asset_of_another_version_is_not_accepted() {
-        let signed = "\(CLIUpdate.sha256Hex(binary))  weto-cli-0.2.5-macos-arm64.tar.gz\n"
+        let signed = "\(CLIUpdate.sha256Hex(binary))  \(CLIUpdate.assetName(version: "0.2.5"))\n"
         h.releases.publish(version: "0.3.0", archive: binary, sums: signed)
         XCTAssertEqual(h.run("update"), ExitCode.failure)
         XCTAssertEqual(h.output.errors, [
