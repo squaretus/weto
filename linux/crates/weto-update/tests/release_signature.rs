@@ -44,7 +44,14 @@ fn every_fixture_case_matches_the_verification() {
             other => panic!("неизвестный ключ «{other}»"),
         })
         .unwrap();
-        let (mut sums, mut signature) = (sums.clone(), signature.clone());
+        let (mut sums, mut signature) = (
+            case.sums
+                .as_deref()
+                .map_or_else(|| sums.clone(), |own| decode_base64(own).unwrap()),
+            case.signature
+                .as_deref()
+                .map_or_else(|| signature.clone(), |own| decode_base64(own).unwrap()),
+        );
         match case.tamper.as_deref() {
             None => {}
             Some("flipFirstByteOfSums") => sums[0] ^= 0xff,
@@ -123,6 +130,33 @@ fn a_name_must_match_the_whole_line() {
     assert_eq!(checksum_for("abc  name\n", "name"), None, "не sha256");
 }
 
+/// Формат `sha256sum` строго: один пробел — не строка; две разные суммы
+/// одного имени — имени нет; повтор той же суммы — не конфликт.
+#[test]
+fn only_the_sha256sum_line_format_is_accepted() {
+    use weto_update::signature::checksum_for;
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+
+    assert_eq!(checksum_for(&format!("{a} name\n"), "name"), None);
+    assert_eq!(
+        checksum_for(&format!("{a}  name\n"), "name"),
+        Some(a.clone())
+    );
+    assert_eq!(
+        checksum_for(&format!("{a} *name\n"), "name"),
+        Some(a.clone())
+    );
+    assert_eq!(checksum_for(&format!("{a}   name\n"), "name"), None);
+    assert_eq!(
+        checksum_for(&format!("{a}  name\n{b}  name\n"), "name"),
+        None
+    );
+    assert_eq!(
+        checksum_for(&format!("{a}  name\n{a} *name\n"), "name"),
+        Some(a)
+    );
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Suite {
@@ -139,6 +173,9 @@ struct Case {
     key: String,
     tamper: Option<String>,
     asset: String,
+    /// Свой список и своя подпись вместо общих.
+    sums: Option<String>,
+    signature: Option<String>,
     expect: Expect,
 }
 

@@ -79,15 +79,31 @@ pub fn verify_signature(
         .map_err(|_| SignatureFailure::BadSignature)
 }
 
-/// Сумма ассета из `SHA256SUMS`: строки `<hex>  <имя>`, в двоичном режиме —
-/// `<hex> *<имя>`. Имя сверяется целиком.
+/// Сумма ассета из `SHA256SUMS`. Строка — ровно формат `sha256sum`: 64 hex,
+/// пробел, затем пробел (текстовый режим) или `*` (двоичный), затем имя; остальное
+/// не строка. Имя сверяется целиком. Если у имени две разные суммы, его нет:
+/// выбирать между ними нечем, и это тот же отказ, что и «ассета нет».
 pub fn checksum_for(sums: &str, name: &str) -> Option<String> {
-    sums.lines().find_map(|line| {
-        let (hash, file) = line.split_once(' ')?;
-        let file = file.strip_prefix(' ').or_else(|| file.strip_prefix('*'))?;
-        (file == name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
-            .then(|| hash.to_ascii_lowercase())
-    })
+    let mut found: Option<String> = None;
+    for line in sums.lines() {
+        let Some(hash) = line.get(..64) else { continue };
+        let Some(file) = line.get(65..) else { continue };
+        if !hash.chars().all(|c| c.is_ascii_hexdigit()) || line.as_bytes()[64] != b' ' {
+            continue;
+        }
+        let Some(file) = file.strip_prefix(' ').or_else(|| file.strip_prefix('*')) else {
+            continue;
+        };
+        if file != name {
+            continue;
+        }
+        let hash = hash.to_ascii_lowercase();
+        match &found {
+            Some(other) if *other != hash => return None,
+            _ => found = Some(hash),
+        }
+    }
+    found
 }
 
 /// Подпись сошлась и ассет назван в подписанном списке: возвращает его сумму.

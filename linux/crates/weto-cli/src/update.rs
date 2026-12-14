@@ -156,8 +156,10 @@ pub fn replace_file(executable: &Path, contents: &[u8]) -> io::Result<()> {
             .open(&staged)?;
         file.write_all(contents)?;
         file.sync_all()?;
-        // Режим при создании режет umask — задаём его явно.
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+        // Режим при создании режет umask — задаём его явно, и по дескриптору:
+        // путь к этому моменту могли подменить симлинком, и root поменял бы
+        // права чужому файлу.
+        file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
         std::fs::rename(&staged, executable)
     })();
     if result.is_err() {
