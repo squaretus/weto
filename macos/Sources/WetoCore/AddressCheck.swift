@@ -6,6 +6,9 @@ public struct AddressGroup: Equatable, Sendable {
     /// Имена сервисов в порядке списка настроек.
     public let services: [String]
 
+    /// Имя ipinfo среди групп расхождения: он не сервис адреса, но называет адрес так же.
+    public static let ipinfoName = "ipinfo"
+
     public init(address: String, services: [String]) {
         self.address = address
         self.services = services
@@ -91,6 +94,18 @@ public struct AddressCheckReport: Equatable, Sendable {
     public var agreedAddress: String? {
         if case .agreed(let address) = agreement { return address }
         return nil
+    }
+
+    /// Сервисы согласились на A, а полная проба — ipinfo — назвала B ≠ A: какой адрес наш,
+    /// неизвестно. Группы расхождения — сервисы с A, затем `ipinfo` с B. `nil` — расхождения
+    /// нет: адреса совпали, ipinfo не назвал адрес или расходятся сами сервисы
+    /// (тогда расходятся они, а не ipinfo).
+    public func ipinfoDisagreement(ipinfoAddress: String?) -> [AddressGroup]? {
+        guard case .agreed(let agreed) = agreement, let ipinfoAddress, ipinfoAddress != agreed else { return nil }
+        return [
+            AddressGroup(address: agreed, services: names(answering: agreed)),
+            AddressGroup(address: ipinfoAddress, services: [AddressGroup.ipinfoName]),
+        ]
     }
 
     /// Имена сервисов, назвавших адрес, и промолчавших — в порядке списка.

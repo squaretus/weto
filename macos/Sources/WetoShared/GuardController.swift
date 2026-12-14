@@ -466,7 +466,7 @@ final class GuardController {
         guard !Task.isCancelled else { return false }
 
         applyLatestNetworkOutcome(
-            report, agreement: address.agreement, addressTraces: address.traces,
+            report, address: address,
             revision: expected, fingerprint: expectedFingerprint,
             trigger: probeTrigger, durationMilliseconds: Self.milliseconds(since: probeStarted)
         )
@@ -513,6 +513,7 @@ final class GuardController {
     }
 
     /// Сервисы адреса разошлись: пауза со своей причиной, прежнее чтение не трогается.
+    /// Одна и та же пауза у обоих расхождений: между сервисами адреса и между ними и ipinfo.
     private func applyDisagreement(_ groups: [AddressGroup], fingerprint: String) {
         markAnswered(fingerprint)
         applyDecision(
@@ -538,13 +539,14 @@ final class GuardController {
 
     private func applyLatestNetworkOutcome(
         _ report: GeoProbeReport,
-        agreement: AddressAgreement,
-        addressTraces: [GeoServiceTrace],
+        address: AddressCheckReport,
         revision expected: Int,
         fingerprint expectedFingerprint: String,
         trigger: CheckEvent.Trigger,
         durationMilliseconds: Int
     ) {
+        let agreement = address.agreement
+        let addressTraces = address.traces
         guard let fingerprint = admissibleFingerprint(
             revision: expected, fingerprint: expectedFingerprint,
             discarded: { outcome in
@@ -552,6 +554,20 @@ final class GuardController {
                           fingerprint: expectedFingerprint, milliseconds: durationMilliseconds)
             }
         ) else { return }
+
+        // Сервисы согласились на A, а ipinfo назвал B ≠ A: провайдер выпустил их разными
+        // выходами, и какой адрес наш, неизвестно. Это расхождение — пауза, а чтение B
+        // не запоминается: вердикт про адрес A страны не получил.
+        var ipinfoAddress: String?
+        if case .resolved(let reading) = report.outcome { ipinfoAddress = reading.ip }
+        if let groups = address.ipinfoDisagreement(ipinfoAddress: ipinfoAddress) {
+            note(report, addressTraces: addressTraces, trigger: trigger, outcome: .failed,
+                 fingerprint: fingerprint, milliseconds: durationMilliseconds, disagreement: groups)
+            // Отчёт остаётся для попапа и журнала: трасса ipinfo объясняет расхождение.
+            onReport(report)
+            applyDisagreement(groups, fingerprint: fingerprint)
+            return
+        }
 
         note(report, addressTraces: addressTraces, trigger: trigger,
              outcome: report.outcome.isResolved ? .answered : .failed,
@@ -616,15 +632,20 @@ final class GuardController {
 
     /// Запись о состоявшейся пробе: показания и трассы сервисов как есть. Проба идёт за проверкой
     /// адреса, и это одна попытка — трассы сервисов адреса стоят в записи первыми.
+    /// `disagreement` — проба ответила, но её адрес разошёлся с сервисами адреса: запись — неудача
+    /// с текстом расхождения, а страна про не тот адрес в неё не идёт.
     private func note(_ report: GeoProbeReport, addressTraces: [GeoServiceTrace], trigger: CheckEvent.Trigger,
-                      outcome: CheckEvent.Outcome, fingerprint: String, milliseconds: Int) {
+                      outcome: CheckEvent.Outcome, fingerprint: String, milliseconds: Int,
+                      disagreement: [AddressGroup]? = nil) {
         var reading: GeoReading?
-        if case .resolved(let value) = report.outcome { reading = value }
+        if disagreement == nil, case .resolved(let value) = report.outcome { reading = value }
         onCheck(CheckEvent(
             date: now(), trigger: trigger, outcome: outcome, fingerprint: fingerprint,
             durationMilliseconds: milliseconds, ip: report.ip, country: reading?.primaryCountry,
             confirmedCountry: reading?.confirmedCountry, confirmSource: reading?.confirmSource?.rawValue,
-            services: addressTraces + report.traces, detail: report.outcome.unavailableDetail
+            services: addressTraces + report.traces,
+            detail: disagreement.map { UnprovenReason.ipServicesDisagree($0).displayText }
+                ?? report.outcome.unavailableDetail
         ))
     }
 

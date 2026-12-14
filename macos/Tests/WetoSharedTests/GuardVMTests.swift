@@ -2607,7 +2607,8 @@ final class GuardVMTests: XCTestCase {
     /// на старте неизвестно ничего, — и хороший вердикт их возвращает: SIGCONT,
     /// а в журнале эпизод с исходом.
     func test_episode_1803_cold_start_pauses_until_the_verdict_resumes() async {
-        let harness = makeDelayedHarness(snapshot: utun5Snapshot())
+        // Сервисы адреса и ipinfo называют один адрес: иначе это уже расхождение.
+        let harness = makeDelayedHarness(snapshot: utun5Snapshot(), checker: StubIPChecker(.address("203.0.113.177")))
         harness.vm.start()
 
         XCTAssertEqual(harness.vm.phase.title, "Проверяю выход")
@@ -2630,7 +2631,8 @@ final class GuardVMTests: XCTestCase {
     /// Тот же холодный старт, но проба ответила «не доказано»: вот здесь цели встают,
     /// и следующий хороший ответ их возвращает — SIGCONT, потомок раньше родителя.
     func test_a_bad_result_on_a_cold_start_pauses_and_the_next_good_one_resumes() async {
-        let harness = makeDelayedHarness(snapshot: utun5Snapshot())
+        // Сервисы адреса и ipinfo называют один адрес: иначе это уже расхождение.
+        let harness = makeDelayedHarness(snapshot: utun5Snapshot(), checker: StubIPChecker(.address("203.0.113.177")))
         harness.vm.start()
 
         await harness.probe.waitUntilStarted()
@@ -4638,6 +4640,177 @@ extension GuardVMTests {
         clock.advance(by: 120)
         h.vm.handle(.tick)
         XCTAssertFalse(h.signaler.killedBatches.isEmpty, "потолок паузы дошёл до завершения")
+    }
+
+    // MARK: - Сервисы согласились, а ipinfo назвал другой адрес
+
+    private static let servicesSay = "198.51.100.231"
+    private static let ipinfoSays = "198.51.100.99"
+    private static let disagreementText =
+        "Сервисы адреса разошлись: geojs — 198.51.100.231; ipinfo — 198.51.100.99"
+
+    /// Холодный старт и затем смена адреса, на которой полная проба называет не тот адрес.
+    private func pausedOnADiagreeingIPInfo(
+        checks: CheckLogStore = CheckLogStore(storage: InMemoryCheckLog()), now: @escaping () -> Date = Date.init
+    ) async -> DelayedHarness {
+        let h = makeDelayedHarness(snapshot: healthySnapshot(), checkLog: checks, now: now)
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+
+        h.checker.mode = .address(Self.servicesSay)
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        XCTAssertEqual(h.vm.phase.pausedReason, .addressChanged(observed: Self.servicesSay), "пауза раньше ответа ipinfo")
+        await h.probe.resumeFirst(with: reading(ip: Self.ipinfoSays))
+        await h.vm.awaitPendingProbe()
+        return h
+    }
+
+    /// Сервисы согласились на A, а ipinfo назвал B ≠ A: какой адрес наш, неизвестно. Цели стоят,
+    /// страна ipinfo про не тот адрес их не возвращает; пауза, начатая сменой адреса, получает
+    /// настоящую причину — расхождение с ipinfo отдельной группой, и журнал называет её же.
+    func test_an_ipinfo_address_that_differs_from_the_services_pauses_with_the_disagreement() async {
+        let h = await pausedOnADiagreeingIPInfo()
+
+        XCTAssertEqual(h.vm.phase.pausedReason, .ipServicesDisagree([
+            AddressGroup(address: Self.servicesSay, services: ["geojs"]),
+            AddressGroup(address: Self.ipinfoSays, services: ["ipinfo"]),
+        ]))
+        XCTAssertEqual(h.vm.phase.pausedReason?.displayText, Self.disagreementText)
+        XCTAssertEqual(h.signaler.batches.map(\.signal), [.stop, .resume, .stop],
+                       "холодный старт встал и вернулся; смена адреса встала, страна ipinfo целей не возвращает")
+        XCTAssertTrue(h.signaler.killedBatches.isEmpty)
+        let newest = h.log.events.filter { $0.episodeID == h.log.events.first?.episodeID }
+        XCTAssertEqual(Set(newest.map(\.reasonText)), [Self.disagreementText], "эпизод назвал настоящую причину")
+    }
+
+    /// Расхождение не перезапускает отсчёт: потолок — от начала паузы, начатой сменой адреса.
+    func test_the_disagreement_does_not_restart_the_pause_countdown() async {
+        let clock = TestClock()
+        let h = makeDelayedHarness(snapshot: healthySnapshot(), now: { clock.now })
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+
+        h.checker.mode = .address(Self.servicesSay)
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        let started = h.vm.phase.pausedSince
+        XCTAssertNotNil(started)
+
+        clock.advance(by: 30)
+        await h.probe.resumeFirst(with: reading(ip: Self.ipinfoSays))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.pausedSince, started)
+        XCTAssertEqual(h.vm.phase.pausedReason?.displayText, Self.disagreementText)
+
+        clock.advance(by: 31)
+        h.vm.handle(.tick)
+        XCTAssertFalse(h.signaler.killedBatches.isEmpty, "потолок считается от начала паузы")
+    }
+
+    /// Чтение B не запоминается: вернулись к прежнему адресу — цели продолжают по запомненному
+    /// чтению, а ipinfo не спрашивается.
+    func test_the_ipinfo_address_is_not_remembered_as_the_established_reading() async {
+        let h = await pausedOnADiagreeingIPInfo()
+        let starts = await h.probe.starts()
+        XCTAssertEqual(starts, 2)
+
+        h.checker.mode = .address("203.0.113.28")
+        h.vm.handle(.geoSchedule)
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.title, "На страже")
+        XCTAssertEqual(h.signaler.batches.last?.signal, .resume)
+        let after = await h.probe.starts()
+        XCTAssertEqual(after, 2, "запомненное чтение осталось прежним")
+    }
+
+    /// Дальше обычный цикл: проверка адреса и полная проба повторяются, пока ipinfo расходится;
+    /// когда сошлись — решение обычное, и цели продолжают.
+    func test_the_check_repeats_until_ipinfo_and_the_services_agree() async {
+        let h = await pausedOnADiagreeingIPInfo()
+
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 3)
+        await h.probe.resumeFirst(with: reading(ip: Self.ipinfoSays))
+        await h.vm.awaitPendingProbe()
+        XCTAssertEqual(h.vm.phase.pausedReason?.displayText, Self.disagreementText, "расходятся — стоят дальше")
+        XCTAssertEqual(h.signaler.batches.map(\.signal), [.stop, .resume, .stop], "второго стопа нет")
+
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 4)
+        await h.probe.resumeFirst(with: reading(ip: Self.servicesSay))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.title, "На страже")
+        XCTAssertEqual(h.signaler.batches.last?.signal, .resume)
+        XCTAssertTrue(h.signaler.killedBatches.isEmpty)
+    }
+
+    /// Холодный старт: запомненного чтения нет, пауза ждала ответа — расхождение становится её причиной.
+    func test_a_cold_start_with_a_diverging_ipinfo_pauses_with_the_disagreement_as_the_reason() async {
+        let h = makeDelayedHarness(snapshot: healthySnapshot())
+        h.checker.mode = .address(Self.servicesSay)
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: reading(ip: Self.ipinfoSays))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.pausedReason?.displayText, Self.disagreementText)
+        XCTAssertEqual(h.signaler.batches.last?.signal, .stop)
+        XCTAssertTrue(h.signaler.killedBatches.isEmpty)
+    }
+
+    /// Ответ получен — любой, включая расхождение: повтор идёт по расписанию, а не на каждом такте.
+    func test_a_diverging_ipinfo_is_repeated_by_the_schedule_not_by_every_tick() async {
+        let h = await pausedOnADiagreeingIPInfo()
+        let calls = h.checker.calls
+        let starts = await h.probe.starts()
+
+        for _ in 0..<5 {
+            h.vm.handle(.tick)
+            await h.vm.awaitPendingProbe()
+        }
+
+        XCTAssertEqual(h.checker.calls, calls, "такт сервисов адреса не просит")
+        let after = await h.probe.starts()
+        XCTAssertEqual(after, starts, "и полной пробы тоже")
+    }
+
+    /// Расхождение — неудача проверки с подробностью, а трассы ipinfo лежат рядом с трассами сервисов.
+    func test_an_ipinfo_divergence_is_recorded_as_a_failed_check_with_both_traces() async {
+        let checks = CheckLogStore(storage: InMemoryCheckLog())
+        _ = await pausedOnADiagreeingIPInfo(checks: checks)
+
+        let record = checks.all.first
+        XCTAssertEqual(record?.outcome, .failed)
+        XCTAssertEqual(record?.detail, Self.disagreementText)
+        XCTAssertEqual(record?.services.map(\.service), ["geojs", "ipinfo"])
+        XCTAssertNil(record?.country, "страна про не тот адрес в запись не идёт")
+    }
+
+    /// Сервисы и ipinfo сошлись на новом адресе — ничего необычного: решает страна.
+    func test_an_ipinfo_address_equal_to_the_services_is_decided_as_before() async {
+        let h = makeDelayedHarness(snapshot: healthySnapshot())
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+
+        h.checker.mode = .address(Self.servicesSay)
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        await h.probe.resumeFirst(with: .resolved(GeoReading(
+            ip: Self.servicesSay, primaryCountry: "RU", confirmedCountry: "RU", confirmSource: .freeipapi
+        )))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase, .danger(.blockedCountry(code: "RU", source: "ipinfo")))
     }
 
     /// Правка списка сервисов цели не трогает и вердикт не обесценивает.

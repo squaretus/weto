@@ -2,6 +2,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import UpdateKitCore
+import UpdateKitSignature
 import WetoCore
 import WetoSystem
 
@@ -12,8 +13,6 @@ enum CLIUpdate {
 
     /// Адрес последнего релиза — тот же, что у обновлятора приложения: репозиторий один.
     static let latestReleaseURL = URL(string: WetoUpdate.configuration.latestReleaseURL)!
-
-    static let checksumsAssetName = "SHA256SUMS"
 
     /// Ассет по точному имени: общая строка с установочным скриптом и релизным workflow.
     static func assetName(version: String) -> String {
@@ -31,27 +30,17 @@ enum CLIUpdate {
         return parsed
     }
 
-    /// Ссылка на ассет приходит из сети: только https и только хосты доставки
-    /// релизов GitHub — тот же список, что у обновлятора приложения.
-    static func isTrustedAssetURL(_ string: String) -> Bool {
-        guard let url = URL(string: string), url.scheme == "https", let host = url.host else { return false }
-        return ReleasePackageURL.allowedHosts.contains(host)
-    }
-
-    /// `SHA256SUMS` в том виде, как его печатает `sha256sum`: «сумма, два пробела, имя»;
-    /// звёздочка перед именем (двоичный режим) допустима.
-    static func parseChecksums(_ text: String) -> [String: String] {
-        var sums: [String: String] = [:]
-        for raw in text.split(whereSeparator: \.isNewline) {
-            let parts = raw.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
-            guard parts.count == 2 else { continue }
-            let sum = parts[0].lowercased()
-            var name = parts[1].trimmingCharacters(in: .whitespaces)
-            if name.hasPrefix("*") { name.removeFirst() }
-            guard sum.count == 64, sum.allSatisfy(\.isHexDigit) else { continue }
-            sums[name] = sum
-        }
-        return sums
+    /// Ссылка на ассет приходит из сети: только `https://github.com/<владелец>/<репозиторий>/releases/download/…`
+    /// и ровно на файл `file` — то же правило, что у хелпера приложения. Хосты доставки
+    /// GitHub допустимы лишь как цель перенаправления, но не как первый адрес.
+    static func isTrustedAssetURL(_ string: String, file: String) -> Bool {
+        let feed = WetoUpdate.configuration
+        guard ReleasePackageURL.isTrusted(string, owner: feed.owner, repository: feed.repository),
+              let url = URL(string: string),
+              url.query == nil, url.fragment == nil,
+              url.lastPathComponent == file
+        else { return false }
+        return true
     }
 
     static func sha256Hex(_ data: Data) -> String {
@@ -125,11 +114,10 @@ enum UpdateFailure: Error, Equatable, Sendable {
     case network(String)
     case badRelease(String)
     case missingAsset(version: String, name: String)
-    case missingChecksums(version: String)
-    case missingChecksum(name: String)
+    /// Подпись релиза не прошла: нет подписи, она не совпала, ассета нет в списке, сумма не сошлась.
+    case signature(ReleaseVerificationFailure)
     case untrustedURL(name: String)
     case download(name: String, detail: String)
-    case checksumMismatch(name: String)
     case badArchive(name: String, detail: String)
     case install(String)
     case noPermission
@@ -144,16 +132,12 @@ enum UpdateFailure: Error, Equatable, Sendable {
             return "не удалось проверить обновления: \(detail)"
         case .missingAsset(let version, let name):
             return "в релизе \(version) нет файла \(name) — ничего не заменено"
-        case .missingChecksums(let version):
-            return "в релизе \(version) нет SHA256SUMS — без контрольной суммы ничего не заменено"
-        case .missingChecksum(let name):
-            return "в SHA256SUMS нет суммы для \(name) — ничего не заменено"
+        case .signature(let failure):
+            return "\(failure.errorDescription ?? failure.reason) — ничего не заменено"
         case .untrustedURL(let name):
             return "ссылка на \(name) ведёт не на GitHub — ничего не заменено"
         case .download(let name, let detail):
             return "не удалось скачать \(name): \(detail) — ничего не заменено"
-        case .checksumMismatch(let name):
-            return "контрольная сумма \(name) не совпала с SHA256SUMS — ничего не заменено"
         case .badArchive(let name, let detail):
             return "архив \(name) не годится: \(detail) — ничего не заменено"
         case .install(let detail):
@@ -240,7 +224,11 @@ struct FileExecutableReplacer: ExecutableReplacing {
     func replace(_ path: String, with contents: Data) -> Result<Void, BoundaryFailure> {
         let temporary = ((path as NSString).deletingLastPathComponent as NSString)
             .appendingPathComponent(Self.temporaryName)
-        let descriptor = open(temporary, O_WRONLY | O_CREAT | O_TRUNC, 0o755)
+        // Файл под этим именем может подложить кто угодно с записью в каталог, а под root
+        // `O_TRUNC` пошёл бы по подложенной ссылке в чужой файл. Поэтому старое имя убирается,
+        // а новый файл создаётся только если его ещё нет и не по ссылке.
+        unlink(temporary)
+        let descriptor = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o755)
         guard descriptor >= 0 else { return .failure(BoundaryFailure(String(cString: strerror(errno)))) }
         // Umask root-сервиса — `077`: права ставятся явно, иначе бинарник не запустил бы никто, кроме root.
         fchmod(descriptor, 0o755)
@@ -268,6 +256,8 @@ struct FileExecutableReplacer: ExecutableReplacing {
 struct UpdateSource: Sendable {
     let fetcher: HTTPFetching
     let currentVersion: String
+    /// Ключ подписи релизов (base64 сырых 32 байт Ed25519). Подменяется только в тестах.
+    var publicKey: String = WetoUpdate.configuration.releaseSigningPublicKey
     var latestURL: URL = CLIUpdate.latestReleaseURL
 
     /// GitHub отвечает 403 на запрос без `User-Agent`.
@@ -295,11 +285,9 @@ struct UpdateSource: Sendable {
 
     func download(_ name: String, in release: CLIRelease) async -> Result<Data, UpdateFailure> {
         guard let link = release.assets[name] else {
-            return .failure(name == CLIUpdate.checksumsAssetName
-                ? .missingChecksums(version: release.version)
-                : .missingAsset(version: release.version, name: name))
+            return .failure(.missingAsset(version: release.version, name: name))
         }
-        guard CLIUpdate.isTrustedAssetURL(link), let url = URL(string: link) else {
+        guard CLIUpdate.isTrustedAssetURL(link, file: name), let url = URL(string: link) else {
             return .failure(.untrustedURL(name: name))
         }
         do {
@@ -312,22 +300,37 @@ struct UpdateSource: Sendable {
         }
     }
 
-    /// Скачать, проверить сумму и распаковать. Бинарник не тронут ни при каком отказе здесь.
+    /// Скачать, проверить подпись и сумму, распаковать. Бинарник не тронут ни при каком отказе здесь.
+    ///
+    /// Порядок общий с Linux: подписанный `SHA256SUMS` → сумма ассета, имя которого строится
+    /// из версии тега → архив → его сумма. Архив неподписанного релиза не скачивается вовсе.
     func fetchExecutable(of release: CLIRelease, unpacker: ArchiveUnpacking) async -> Result<Data, UpdateFailure> {
         let name = CLIUpdate.assetName(version: release.version)
-        // Оба ассета обязаны быть в релизе до того, как что-либо скачано.
+        // Все три ассета обязаны быть в релизе до того, как что-либо скачано.
         guard release.assets[name] != nil else { return .failure(.missingAsset(version: release.version, name: name)) }
-        guard release.assets[CLIUpdate.checksumsAssetName] != nil else {
-            return .failure(.missingChecksums(version: release.version))
+        guard release.assets[ReleaseSignatureAssets.checksums] != nil,
+              release.assets[ReleaseSignatureAssets.signature] != nil
+        else { return .failure(.signature(.notSigned)) }
+        for file in [name, ReleaseSignatureAssets.checksums, ReleaseSignatureAssets.signature] {
+            guard let link = release.assets[file], CLIUpdate.isTrustedAssetURL(link, file: file) else {
+                return .failure(.untrustedURL(name: file))
+            }
         }
 
         let sums: Data
-        switch await download(CLIUpdate.checksumsAssetName, in: release) {
+        switch await download(ReleaseSignatureAssets.checksums, in: release) {
         case .success(let data): sums = data
         case .failure(let failure): return .failure(failure)
         }
-        guard let expected = CLIUpdate.parseChecksums(String(decoding: sums, as: UTF8.self))[name] else {
-            return .failure(.missingChecksum(name: name))
+        let signature: Data
+        switch await download(ReleaseSignatureAssets.signature, in: release) {
+        case .success(let data): signature = data
+        case .failure(let failure): return .failure(failure)
+        }
+        let expected: String
+        switch ReleaseVerifier(publicKeyBase64: publicKey).expectedSHA256(forAsset: name, sums: sums, signature: signature) {
+        case .success(let sum): expected = sum
+        case .failure(let failure): return .failure(.signature(failure))
         }
 
         let archive: Data
@@ -335,7 +338,9 @@ struct UpdateSource: Sendable {
         case .success(let data): archive = data
         case .failure(let failure): return .failure(failure)
         }
-        guard CLIUpdate.sha256Hex(archive) == expected else { return .failure(.checksumMismatch(name: name)) }
+        guard CLIUpdate.sha256Hex(archive) == expected else {
+            return .failure(.signature(.checksumMismatch(name)))
+        }
 
         return unpacker.singleFile(named: CLIUpdate.executableName, inTarGz: archive)
             .mapError { .badArchive(name: name, detail: $0.detail) }

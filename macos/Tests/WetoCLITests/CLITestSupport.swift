@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 @testable import WetoCLI
 import WetoCore
@@ -125,8 +126,28 @@ final class FakeReleaseServer: HTTPFetching, @unchecked Sendable {
 
     static let latestURL = "https://api.github.com/repos/squaretus/weto/releases/latest"
 
+    /// Ключ подписи релизов этого тестового GitHub: приложение получает его открытую
+    /// половину, настоящий ключ релизов в тестах не участвует.
+    let signingKey = Curve25519.Signing.PrivateKey()
+    var publicKeyBase64: String { signingKey.publicKey.rawRepresentation.base64EncodedString() }
+
+    /// Что лежит под `SHA256SUMS.sig`.
+    enum Signature {
+        /// Подпись нашим ключом над точными байтами `SHA256SUMS`.
+        case valid
+        /// Ассета `SHA256SUMS.sig` в релизе нет.
+        case missing
+        /// Подпись чужим ключом.
+        case otherKey
+        /// Подпись настоящая, но над другим списком: суммы изменили после подписи.
+        case ofOtherSums
+    }
+
     /// Релиз с ассетами по точным именам; `nil` у ссылки — ассета нет.
-    func publish(version: String, archive: Data?, sums: String?, assetHost: String = "github.com") {
+    func publish(
+        version: String, archive: Data?, sums: String?, signature: Signature = .valid,
+        assetHost: String = "github.com"
+    ) {
         let name = "weto-cli-\(version)-macos-arm64.tar.gz"
         var assets: [[String: String]] = []
         let base = "https://\(assetHost)/squaretus/weto/releases/download/v\(version)"
@@ -135,8 +156,20 @@ final class FakeReleaseServer: HTTPFetching, @unchecked Sendable {
             serve("\(base)/\(name)", archive)
         }
         if let sums {
+            let bytes = Data(sums.utf8)
             assets.append(["name": "SHA256SUMS", "browser_download_url": "\(base)/SHA256SUMS"])
-            serve("\(base)/SHA256SUMS", Data(sums.utf8))
+            serve("\(base)/SHA256SUMS", bytes)
+            let signed: Data?
+            switch signature {
+            case .valid: signed = try! signingKey.signature(for: bytes)
+            case .missing: signed = nil
+            case .otherKey: signed = try! Curve25519.Signing.PrivateKey().signature(for: bytes)
+            case .ofOtherSums: signed = try! signingKey.signature(for: bytes + Data("\n".utf8))
+            }
+            if let signed {
+                assets.append(["name": "SHA256SUMS.sig", "browser_download_url": "\(base)/SHA256SUMS.sig"])
+                serve("\(base)/SHA256SUMS.sig", signed)
+            }
         }
         assets.append(["name": "Weto-\(version).pkg", "browser_download_url": "\(base)/Weto-\(version).pkg"])
         let body: [String: Any] = ["tag_name": "v\(version)", "assets": assets]
@@ -252,6 +285,8 @@ final class CLIHarness {
     let callerPaths = FakeUserPaths()
     /// Аргументы как введены — их `run` кладёт в окружение, как точка входа.
     var arguments: [String] = []
+    /// Что ответила бы проверка владельцев пути бинарника для системной службы: `nil` — цепочка чиста.
+    var untrustedComponent: String?
     var lowered: [String] = []
     var now = Date(timeIntervalSince1970: 1_800_000_000)
     var interfaces: [RaisedInterface] = [
@@ -300,6 +335,7 @@ final class CLIHarness {
         stdin = StdinQueue(stdinLines.isEmpty ? (stdinLine.map { [$0] } ?? []) : stdinLines)
         let input = stdin
         let clock = now
+        let untrusted = untrustedComponent
         return CLI(env: CLIEnvironment(
             paths: paths,
             systemPaths: systemPaths,
@@ -320,9 +356,12 @@ final class CLIHarness {
             sudoUser: sudoUser,
             userPaths: callerPaths,
             version: version,
-            updateSource: UpdateSource(fetcher: releases, currentVersion: version),
+            updateSource: UpdateSource(
+                fetcher: releases, currentVersion: version, publicKey: releases.publicKeyBase64
+            ),
             unpacker: PassthroughUnpacker(),
             replacer: replacer,
+            untrustedForRoot: { _ in untrusted },
             ipChecker: IPChecker(fetcher: ipServer),
             makeProbe: { _ in FixedProbe(report) },
             locator: EmptyLocator(),

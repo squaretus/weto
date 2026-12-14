@@ -356,6 +356,41 @@ final class StatusPresentationTests: XCTestCase {
         XCTAssertEqual(Set(lines.map(\.id)).count, lines.count, "строки различимы для списка")
     }
 
+    /// Сервисы согласились на A, а ipinfo назвал B: строка на адрес, ipinfo — отдельной группой;
+    /// страна ipinfo про не тот адрес в строки не идёт.
+    func test_an_ipinfo_address_that_differs_from_the_agreed_one_is_shown_as_a_disagreement() {
+        let report = GeoProbeReport(
+            ip: "198.51.100.99", ipinfo: .answered("KZ"), confirmation: .answered("KZ"),
+            confirmSource: .freeipapi, hasNetworkPath: true, checkedAt: moment.addingTimeInterval(1)
+        )
+        let lines = StatusPresentation.lines(
+            for: .paused(since: t0, reason: .ipServicesDisagree([])), report: report,
+            addressCheck: check(answer("geojs", "203.0.113.28")),
+            timeZone: utc
+        )
+        XCTAssertEqual(lines, [
+            StatusLine(key: "IP", value: "203.0.113.28 — geojs"),
+            StatusLine(key: "", value: "198.51.100.99 — ipinfo"),
+            StatusLine(key: "Проверено", value: "02:40:00"),
+        ])
+    }
+
+    /// Отчёт старше проверки адреса описывает прежний адрес, а не ответ ipinfo на эту проверку:
+    /// пока идёт проба после смены адреса, расхождения он не показывает.
+    func test_a_report_older_than_the_address_check_is_not_a_disagreement() {
+        let lines = StatusPresentation.lines(
+            for: .paused(since: t0, reason: .addressChanged(observed: "203.0.113.28")),
+            report: GeoProbeReport(
+                ip: "198.51.100.99", ipinfo: .answered("KZ"), confirmation: .answered("KZ"),
+                confirmSource: .freeipapi, hasNetworkPath: true, checkedAt: moment.addingTimeInterval(-600)
+            ),
+            addressCheck: check(answer("geojs", "203.0.113.28")),
+            timeZone: utc
+        )
+        XCTAssertEqual(lines.first, StatusLine(key: "IP", value: "203.0.113.28"))
+        XCTAssertEqual(lines[1], StatusLine(key: "Адрес", value: "geojs"))
+    }
+
     func test_insufficient_answers_with_ipinfo_name_ipinfo_as_the_source_of_the_address() {
         let lines = StatusPresentation.lines(
             for: .interference(reading, reason: .geoUnavailable("сервисы адреса не ответили")),

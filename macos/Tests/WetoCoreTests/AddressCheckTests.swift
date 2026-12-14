@@ -214,6 +214,48 @@ final class AddressCheckTests: XCTestCase {
         XCTAssertEqual(AddressCheck.silentText(["ifconfig", "whoami"]), "ifconfig, whoami не ответили")
     }
 
+    // MARK: - Расхождение с ipinfo
+
+    private func report(_ answers: [(String, String?)]) -> AddressCheckReport {
+        AddressCheckReport(readings: answers.map { reading($0.0, $0.1) }, checkedAt: Date(timeIntervalSince1970: 0))
+    }
+
+    /// Сервисы согласились на A, а ipinfo назвал B ≠ A: группы — сервисы с A, затем `ipinfo` с B.
+    func test_ipinfo_naming_another_address_than_the_agreed_one_is_a_disagreement() {
+        let groups = report([("geojs", "203.0.113.28"), ("myip", "203.0.113.28")])
+            .ipinfoDisagreement(ipinfoAddress: "198.51.100.7")
+
+        XCTAssertEqual(groups, [
+            AddressGroup(address: "203.0.113.28", services: ["geojs", "myip"]),
+            AddressGroup(address: "198.51.100.7", services: ["ipinfo"]),
+        ])
+        XCTAssertEqual(
+            UnprovenReason.ipServicesDisagree(groups ?? []).displayText,
+            "Сервисы адреса разошлись: geojs, myip — 203.0.113.28; ipinfo — 198.51.100.7"
+        )
+    }
+
+    /// Молчащий сервис в группу не попадает: имена — только назвавшие адрес.
+    func test_the_services_group_of_a_disagreement_names_only_those_who_answered() {
+        let groups = report([("geojs", "203.0.113.28"), ("myip", nil), ("x", "203.0.113.28")])
+            .ipinfoDisagreement(ipinfoAddress: "198.51.100.7")
+
+        XCTAssertEqual(groups?.first, AddressGroup(address: "203.0.113.28", services: ["geojs", "x"]))
+    }
+
+    /// Нет расхождения: адреса совпали, ipinfo не назвал адрес или расходятся сами сервисы.
+    func test_there_is_no_ipinfo_disagreement_without_an_agreement_and_a_different_address() {
+        let agreed = report([("geojs", "203.0.113.28"), ("myip", "203.0.113.28")])
+        XCTAssertNil(agreed.ipinfoDisagreement(ipinfoAddress: "203.0.113.28"))
+        XCTAssertNil(agreed.ipinfoDisagreement(ipinfoAddress: nil))
+
+        let disagreed = report([("geojs", "203.0.113.28"), ("myip", "198.51.100.7")])
+        XCTAssertNil(disagreed.ipinfoDisagreement(ipinfoAddress: "192.0.2.9"), "расходятся сами сервисы")
+
+        let insufficient = report([("geojs", "203.0.113.28"), ("myip", nil)])
+        XCTAssertNil(insufficient.ipinfoDisagreement(ipinfoAddress: "198.51.100.7"))
+    }
+
     func test_the_failure_of_a_check_is_explained_for_the_journal() {
         let report = AddressCheckReport(
             readings: [reading("geojs", nil), reading("myip", "203.0.113.28"), reading("x", nil)],

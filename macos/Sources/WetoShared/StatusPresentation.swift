@@ -190,6 +190,20 @@ public enum StatusPresentation {
         let checked = StatusLine(key: "Проверено", value: time(addressCheck.checkedAt, in: timeZone))
         var lines: [StatusLine] = []
 
+        // Сервисы согласились на один адрес, а ipinfo назвал другой: расхождение, и ipinfo
+        // в нём — отдельная группа. Страна ipinfo про не тот адрес молчит. Отчёт старше
+        // проверки адреса — про прежний адрес, а не ответ на эту проверку: пока идёт проба
+        // после смены адреса, расхождением он не считается.
+        var ipinfoAddress: String?
+        if let report, case .answered = report.ipinfo, report.checkedAt >= addressCheck.checkedAt {
+            ipinfoAddress = report.ip
+        }
+        if let groups = addressCheck.ipinfoDisagreement(ipinfoAddress: ipinfoAddress) {
+            lines += groupLines(groups)
+            lines.append(checked)
+            return lines
+        }
+
         switch addressCheck.agreement {
         case .agreed(let address):
             lines.append(StatusLine(key: "IP", value: address))
@@ -200,12 +214,7 @@ public enum StatusPresentation {
             lines.append(StatusLine(key: "Адрес", value: names))
             lines += countryLines(for: address, report: report, known: known)
         case .disagreed(let groups):
-            for (index, group) in groups.enumerated() {
-                lines.append(StatusLine(
-                    key: index == 0 ? "IP" : "",
-                    value: "\(group.address) — \(group.services.joined(separator: ", "))"
-                ))
-            }
+            lines += groupLines(groups)
             lines.append(ipinfoLine(report: report, known: known))
         case .insufficient:
             if let ip = report?.ip {
@@ -216,6 +225,13 @@ public enum StatusPresentation {
         }
         lines.append(checked)
         return lines
+    }
+
+    /// Строка на адрес: первая с ключом `IP`, следующие с пустым — рендер без ключа.
+    private static func groupLines(_ groups: [AddressGroup]) -> [StatusLine] {
+        groups.enumerated().map { index, group in
+            StatusLine(key: index == 0 ? "IP" : "", value: "\(group.address) — \(group.services.joined(separator: ", "))")
+        }
     }
 
     /// Страны — из отчёта пробы, если он про этот адрес, иначе из запомненного чтения.

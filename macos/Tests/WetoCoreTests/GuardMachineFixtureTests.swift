@@ -11,7 +11,7 @@ final class GuardMachineFixtureTests: XCTestCase {
 
     func test_every_fixture_case_matches_the_machine() throws {
         let suite = try loadSuite()
-        XCTAssertEqual(suite.version, 4, "версия фикстур разъехалась с раннером")
+        XCTAssertEqual(suite.version, 5, "версия фикстур разъехалась с раннером")
         XCTAssertFalse(suite.cases.isEmpty, "фикстуры пусты — файл не найден или испорчен")
 
         let reading = suite.reading.asReading

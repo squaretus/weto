@@ -43,6 +43,10 @@ struct CLIEnvironment {
     var updateSource: UpdateSource
     var unpacker: ArchiveUnpacking = TarUnpacker()
     var replacer: ExecutableReplacing = FileExecutableReplacer()
+    /// Компонент пути бинарника, из-за которого его нельзя доверить системной службе
+    /// от root (чужой владелец, запись для остальных); `nil` — цепочка чиста.
+    /// Граница: владельца root в тесте не воспроизвести.
+    var untrustedForRoot: (String) -> String? = { ServiceManager.untrustedComponent(executable: $0, owner: 0, top: "/") }
     /// Сервисы адреса: `ipservice add` и `test` спрашивают их, ipinfo не трогая.
     var ipChecker: IPChecking
     /// Разовая проба для `check`, когда охрана не запущена.
@@ -934,6 +938,12 @@ final class CLI {
     private func serviceInstall() -> Int32 {
         guard let executable = resolvedExecutable() else {
             err("не удалось определить путь к weto")
+            return ExitCode.failure
+        }
+        // Системная служба — это root, запускающий файл: если его или каталог над
+        // ним может подменить не-root, установка выдаёт root-права тому, кто подменит.
+        if env.paths.isSystem, let path = env.untrustedForRoot(executable) {
+            err(ServiceManager.untrustedBinaryText(path))
             return ExitCode.failure
         }
         let manager = serviceManager

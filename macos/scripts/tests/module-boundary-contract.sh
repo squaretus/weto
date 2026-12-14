@@ -60,8 +60,9 @@ check WetoShared "$(printf '%s\n' AppKit Darwin Foundation Observation SwiftUI U
 # Терминальная версия — оболочка над тем же бэкендом охраны. Уведомлений рабочего
 # стола, SwiftUI и AppKit у неё нет: новости уходят строкой в лог, а под root
 # у LaunchDaemon нет GUI-сессии, которую AppKit спрашивал бы. CryptoKit — сумма
-# скачанного обновления, UpdateKitCore — версии и хосты доставки релизов.
-check WetoCLI "$(printf '%s\n' CryptoKit Darwin Foundation UpdateKitCore WetoCore WetoDesign WetoShared WetoSystem)"
+# скачанного обновления, UpdateKitCore — версии и хосты доставки релизов,
+# UpdateKitSignature — проверка подписи релиза.
+check WetoCLI "$(printf '%s\n' CryptoKit Darwin Foundation UpdateKitCore UpdateKitSignature WetoCore WetoDesign WetoShared WetoSystem)"
 
 check_update_kit UpdateKitCore "$(printf '%s\n' Foundation)"
 check_update_kit UpdateKitXPC "$(printf '%s\n' Foundation)"

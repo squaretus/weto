@@ -766,8 +766,11 @@ public final class GuardVM {
     /// Пауза, ждавшая ответа, узнала свою настоящую причину — эпизод называет её.
     /// «Выход ещё не проверен» не отвечало бы, кто именно промолчал: ради этого
     /// вопроса журнал и читают, когда цели завершились по потолку.
+    /// Так же ждёт ответа пауза, начатая сменой адреса: если полная проба назвала не тот
+    /// адрес, что сервисы адреса, её настоящая причина — расхождение. Раз причина
+    /// заменилась, прежней в `previous` уже нет, и называется она один раз.
     private func nameWaitingPauseReason(from previous: GuardPhase, to phase: GuardPhase) {
-        guard case .paused(_, .exitNotVerified) = previous,
+        guard case .paused(_, let waiting) = previous, waiting.isAwaitingAnswer,
               case .paused(_, let reason) = phase, reason != previous.pausedReason,
               let episodeID = pauseEpisodeID
         else { return }
@@ -1379,6 +1382,16 @@ public final class GuardVM {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in self?.handle(.tick) }
             }
+        }
+    }
+}
+
+private extension UnprovenReason {
+    /// Причина временная: пауза с ней ждёт ответа пробы и ещё назовёт настоящую.
+    var isAwaitingAnswer: Bool {
+        switch self {
+        case .exitNotVerified, .addressChanged: return true
+        case .geoUnavailable, .confirmationUnavailable, .ipServicesDisagree: return false
         }
     }
 }
