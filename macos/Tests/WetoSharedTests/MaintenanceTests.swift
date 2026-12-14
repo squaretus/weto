@@ -50,7 +50,7 @@ private struct RecordingSecrets: SecretStoring {
     func read(account: String) -> String? { nil }
 
     func write(_ value: String?, account: String) -> Result<Void, SecretStoreError> {
-        recorder.record("secrets.write")
+        recorder.record("secrets.write:\(account)")
         return result
     }
 }
@@ -183,6 +183,14 @@ final class MaintenanceTests: XCTestCase {
         XCTAssertTrue(result.failureText?.contains("launchd") == true)
         XCTAssertTrue(result.completed.contains(.clearSettings), "остальные шаги всё равно выполняются")
         XCTAssertTrue(result.completed.contains(.removeBundle))
+    }
+
+    /// Значения секретных заголовков сервисов адреса стираются так же, как токен ipinfo.
+    func test_uninstall_erases_the_token_and_the_header_secrets() {
+        _ = makeMaintenance().uninstall()
+
+        let writes = recorder.recorded.filter { $0.hasPrefix("secrets.write") }
+        XCTAssertEqual(writes, ["secrets.write:token", "secrets.write:\(Constants.ipServiceSecretsAccount)"])
     }
 
     func test_keychain_failure_is_reported() {

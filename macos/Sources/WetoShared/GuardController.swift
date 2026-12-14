@@ -22,6 +22,7 @@ final class GuardController {
     private let settings: SettingsStore
     private let snapshotReader: NetworkSnapshotReading
     private let geoProbe: GeoProbing
+    private let ipChecker: IPChecking
     private let debounceInterval: TimeInterval
     private let now: () -> Date
 
@@ -35,6 +36,8 @@ final class GuardController {
     private let onCheck: (CheckEvent) -> Void
     /// `nil` гасит показания: устаревшие адрес и страна на экране читаются как «я всё ещё под VPN».
     private let onReport: (GeoProbeReport?) -> Void
+    /// Итог последней проверки адреса; `nil` гасит его вместе с показаниями.
+    private let onAddressCheck: (AddressCheckReport?) -> Void
 
     private(set) var machine: GuardMachine
     private var lastEmittedPhase: GuardPhase?
@@ -76,6 +79,11 @@ final class GuardController {
         /// `previousRevision` в объявлении потери пришлось бы подделывать текущей
         /// ревизией, и причина `configurationAndNetworkChanged` не приходила бы никогда.
         let revision: Int
+
+        /// Чтение полное: страна названа и подтверждена. Только на полное чтение можно
+        /// опереться, не спрашивая ipinfo, — неполное решение было «не доказано»,
+        /// и ipinfo спрашивается на каждой проверке, пока оно не станет полным.
+        var isComplete: Bool { reading.confirmedCountry != nil }
     }
 
     private struct AnnouncedLoss: Equatable {
@@ -87,17 +95,21 @@ final class GuardController {
         settings: SettingsStore,
         snapshotReader: NetworkSnapshotReading,
         geoProbe: GeoProbing,
+        ipChecker: IPChecking,
         debounceInterval: TimeInterval,
         now: @escaping () -> Date = Date.init,
         machine: GuardMachine = GuardMachine(),
         vpnAppStatus: @escaping () -> VPNAppStatus,
         onPhase: @escaping (GuardPhase, GuardEffect, VerdictOrigin?) -> Void,
         onReport: @escaping (GeoProbeReport?) -> Void,
+        onAddressCheck: @escaping (AddressCheckReport?) -> Void = { _ in },
         onCheck: @escaping (CheckEvent) -> Void = { _ in }
     ) {
         self.settings = settings
         self.snapshotReader = snapshotReader
         self.geoProbe = geoProbe
+        self.ipChecker = ipChecker
+        self.onAddressCheck = onAddressCheck
         self.debounceInterval = debounceInterval
         self.now = now
         self.machine = machine
@@ -175,6 +187,7 @@ final class GuardController {
             if !hasVerdictForPath {
                 // Экран не должен показывать защиту, которой нет; проба нужна ради показаний.
                 onReport(nil)
+                onAddressCheck(nil)
                 startProbe(after: debounceInterval, trigger: probeTrigger)
             }
             return
@@ -239,7 +252,10 @@ final class GuardController {
         let loss = AnnouncedLoss(cause: staleness.cause, fingerprint: fingerprint)
 
         // Показания гасим один раз на потерю: они про путь, которого уже нет.
-        if announcedLoss != loss, established != nil { onReport(nil) }
+        if announcedLoss != loss, established != nil {
+            onReport(nil)
+            onAddressCheck(nil)
+        }
         announcedLoss = loss
 
         // Эффекта на проход один: потеря ставит на паузу, а такт сразу за ней
@@ -340,62 +356,156 @@ final class GuardController {
         probeTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(interval))
             guard !Task.isCancelled else { return }
-            self?.pendingTrigger = nil
-
-            let started = ContinuousClock.now
-            self?.isProbeInFlight = true
-            let report = await self?.geoProbe.probe()
-            self?.isProbeInFlight = false
-            guard let report, !Task.isCancelled else { return }
-
-            let elapsed = ContinuousClock.now - started
-            let milliseconds = Int((Double(elapsed.components.seconds)
-                + Double(elapsed.components.attoseconds) / 1e18) * 1000)
-
-            self?.applyLatestNetworkOutcome(report, revision: expected, fingerprint: expectedFingerprint,
-                                            trigger: trigger, durationMilliseconds: milliseconds)
+            await self?.runCheck(trigger: trigger, revision: expected, fingerprint: expectedFingerprint)
         }
+    }
+
+    /// Одна проверка: сперва адрес у сервисов адреса, и только если нужна страна — полная проба.
+    ///
+    /// Полная проба (ipinfo и подтверждение) спрашивается, когда: запомненного чтения нет;
+    /// согласованный адрес отличается от адреса чтения; чтение неполное; сервисы адреса
+    /// не дали согласия по молчанию (ipinfo тогда — источник адреса). Расхождение сервисов
+    /// пробы не просит: пока адреса не сойдутся, спрашивать про страну нечего.
+    ///
+    /// Вся проверка — один «полёт»: второй не начинается, пока идёт первый.
+    private func runCheck(trigger: CheckEvent.Trigger, revision expected: Int, fingerprint expectedFingerprint: String) async {
+        pendingTrigger = nil
+        isProbeInFlight = true
+
+        let started = ContinuousClock.now
+        let readings = await ipChecker.check(settings.activeIPServiceRequests)
+        guard !Task.isCancelled else {
+            isProbeInFlight = false
+            return
+        }
+        let address = AddressCheckReport(readings: readings, checkedAt: now(), durationMilliseconds: Self.milliseconds(since: started))
+
+        // Проверка адреса — такой же ответ про путь, как и проба: к чужим настройкам
+        // и чужому пути она не применяется.
+        guard let fingerprint = admissibleFingerprint(
+            revision: expected, fingerprint: expectedFingerprint,
+            discarded: { outcome in self.note(address, trigger: trigger, outcome: outcome, fingerprint: expectedFingerprint) }
+        ) else {
+            isProbeInFlight = false
+            return
+        }
+
+        onAddressCheck(address)
+
+        switch address.agreement {
+        case .disagreed(let groups):
+            isProbeInFlight = false
+            note(address, trigger: trigger, outcome: .failed, fingerprint: fingerprint)
+            applyDisagreement(groups, fingerprint: fingerprint)
+            return
+
+        case .agreed(let agreed):
+            if let established, established.isComplete, established.reading.ip == agreed {
+                isProbeInFlight = false
+                note(address, trigger: trigger, outcome: .answered, fingerprint: fingerprint)
+                carryOver(established.reading, to: fingerprint)
+                return
+            }
+            note(address, trigger: trigger, outcome: .answered, fingerprint: fingerprint)
+
+        case .insufficient:
+            note(address, trigger: trigger, outcome: .failed, fingerprint: fingerprint)
+        }
+
+        // Адрес новый — страна о нём неизвестна: цели встают сразу, а не после ответа ipinfo.
+        var probeTrigger = trigger
+        if case .agreed(let agreed) = address.agreement, let established, established.reading.ip != agreed {
+            probeTrigger = .addressChanged
+            applyAddressChanged(agreed, previous: established.reading, fingerprint: fingerprint)
+        }
+
+        let probeStarted = ContinuousClock.now
+        let report = await geoProbe.probe()
+        isProbeInFlight = false
+        guard !Task.isCancelled else { return }
+
+        applyLatestNetworkOutcome(
+            report, agreement: address.agreement, revision: expected, fingerprint: expectedFingerprint,
+            trigger: probeTrigger, durationMilliseconds: Self.milliseconds(since: probeStarted)
+        )
+    }
+
+    private static func milliseconds(since start: ContinuousClock.Instant) -> Int {
+        let elapsed = ContinuousClock.now - start
+        return Int((Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18) * 1000)
+    }
+
+    /// Барьер ответа: ревизия настроек и отпечаток выхода, снятые на старте, обязаны
+    /// совпасть с нынешними. Возвращает нынешний отпечаток или `nil`, сообщив `discarded` причину.
+    ///
+    /// Барьер ревизии технически можно сузить — настройки и снимок читаются непосредственно
+    /// перед применением, а от чужого пути защищает отпечаток, — но он держит инвариант
+    /// «устаревший результат не возвращает safe» структурно, а не рассуждением, и он же
+    /// единственный источник `discardedSettingsChanged` в общей схеме выгрузки. Цена — один
+    /// запрос на правку настроек, событие редкое и пользовательское.
+    private func admissibleFingerprint(
+        revision expected: Int,
+        fingerprint expectedFingerprint: String,
+        discarded: (CheckEvent.Outcome) -> Void
+    ) -> String? {
+        guard revision == expected else {
+            discarded(.discardedSettingsChanged)
+            return nil
+        }
+        // Путь наружу сменился, пока проверка летела: её ответ описывает уже не нас.
+        let fingerprint = snapshotReader.snapshot().verdictFingerprint
+        guard fingerprint == expectedFingerprint else {
+            discarded(.discardedPathChanged)
+            return nil
+        }
+        return fingerprint
+    }
+
+    /// Адрес тот же, что у полного запомненного чтения: чтение переезжает на новый отпечаток
+    /// и текущую ревизию настроек, решение принимается по нему — без ipinfo.
+    private func carryOver(_ reading: GeoReading, to fingerprint: String) {
+        established = EstablishedReading(reading: reading, fingerprint: fingerprint, revision: revision)
+        announcedLoss = nil
+        applyDecision(geo: .resolved(reading), origin: .established, fingerprint: fingerprint)
+    }
+
+    /// Сервисы адреса разошлись: пауза со своей причиной, прежнее чтение не трогается.
+    private func applyDisagreement(_ groups: [AddressGroup], fingerprint: String) {
+        applyDecision(
+            geo: .unavailable("сервисы адреса разошлись"), origin: established == nil ? nil : .established,
+            fingerprint: fingerprint, unproven: .ipServicesDisagree(groups)
+        )
+    }
+
+    private func applyAddressChanged(_ observed: String, previous: GeoReading, fingerprint: String) {
+        applyDecision(
+            geo: .addressChanged(observed: observed, previous: previous), origin: .established,
+            fingerprint: fingerprint
+        )
     }
 
     private func applyLatestNetworkOutcome(
         _ report: GeoProbeReport,
+        agreement: AddressAgreement,
         revision expected: Int,
         fingerprint expectedFingerprint: String,
         trigger: CheckEvent.Trigger,
         durationMilliseconds: Int
     ) {
-        // Барьер ревизии: ответ пробы, начатой при прежних настройках, не применяется.
-        //
-        // Технически его можно сузить — настройки и снимок читаются непосредственно
-        // перед применением, а от чужого пути защищает отпечаток, — но он держит
-        // инвариант «устаревший результат не возвращает safe» структурно, а не
-        // рассуждением, и он же единственный источник `discardedSettingsChanged`
-        // в общей схеме выгрузки. Цена — один запрос на правку настроек, событие
-        // редкое и пользовательское.
-        guard revision == expected else {
-            note(report, trigger: trigger, outcome: .discardedSettingsChanged,
-                 fingerprint: expectedFingerprint, milliseconds: durationMilliseconds)
-            return
-        }
-
-        let config = settings.guardConfig
-        let snapshot = snapshotReader.snapshot()
-        let vpn = vpnAppStatus()
-        let fingerprint = snapshot.verdictFingerprint
-
-        // Путь наружу сменился, пока проба летела: её ответ описывает уже не нас.
-        guard fingerprint == expectedFingerprint else {
-            note(report, trigger: trigger, outcome: .discardedPathChanged,
-                 fingerprint: expectedFingerprint, milliseconds: durationMilliseconds)
-            return
-        }
+        guard let fingerprint = admissibleFingerprint(
+            revision: expected, fingerprint: expectedFingerprint,
+            discarded: { outcome in
+                self.note(report, trigger: trigger, outcome: outcome,
+                          fingerprint: expectedFingerprint, milliseconds: durationMilliseconds)
+            }
+        ) else { return }
 
         note(report, trigger: trigger, outcome: report.outcome.isResolved ? .answered : .failed,
              fingerprint: fingerprint, milliseconds: durationMilliseconds)
         // Отчёт отдаётся и при отказе: попап обязан показать, кто именно молчал.
         onReport(report)
 
-        let geo = admissibleOutcome(of: report)
+        let geo = admissibleOutcome(of: report, agreement: agreement)
         switch geo {
         case .resolved(let reading):
             established = EstablishedReading(reading: reading, fingerprint: fingerprint, revision: revision)
@@ -410,6 +520,19 @@ final class GuardController {
         default:
             break
         }
+        applyDecision(
+            geo: geo, origin: geo.isResolved ? .current : (established == nil ? nil : .established),
+            fingerprint: fingerprint
+        )
+    }
+
+    /// Решение по чтению и его применение: общий хвост всех исходов проверки.
+    /// `unproven` — причина «не доказано», когда политика её не знает (расхождение сервисов).
+    private func applyDecision(
+        geo: GeoOutcome, origin: VerdictOrigin?, fingerprint: String, unproven: UnprovenReason? = nil
+    ) {
+        let config = settings.guardConfig
+        let snapshot = snapshotReader.snapshot()
         lastSnapshot = snapshot
 
         guard settings.isEnabled, config.hasTargets else {
@@ -418,11 +541,12 @@ final class GuardController {
             return
         }
 
+        let vpn = vpnAppStatus()
         let tunnel = VPNTunnelStatus(chosen: config.vpnTunnel, snapshot: snapshot)
-        let decision = GuardPolicy.decide(GuardSignals(
+        var decision = GuardPolicy.decide(GuardSignals(
             isEnabled: settings.isEnabled, vpn: vpn, tunnel: tunnel, geo: geo, config: config
         ))
-        let origin: VerdictOrigin? = geo.isResolved ? .current : (established == nil ? nil : .established)
+        if let unproven, case .unproven = decision { decision = .unproven(unproven) }
 
         // Этот ответ откроет эпизод паузы — значит журналу нужен разбор свежести:
         // что было с выходом в момент, когда цели встали. Разбор есть только тогда,
@@ -449,18 +573,40 @@ final class GuardController {
         ))
     }
 
-    /// ipinfo молчит — совпал ли адрес от резервного сервиса с адресом установленного вердикта.
-    /// Совпал — `.degraded` (доказательство неизменности); другой — `.addressChanged` (страна не проверена);
-    /// адреса нет — как есть. Путь значения не имеет: тот же адрес означает тот же выход
-    /// и после смены интерфейса — так возвращаются цели, вставшие на потере вердикта.
-    private func admissibleOutcome(of report: GeoProbeReport) -> GeoOutcome {
-        let outcome = report.outcome
-        guard case .unavailable(let detail) = outcome else { return outcome }
-        guard let established, let address = report.ip else { return outcome }
-        guard address == established.reading.ip else {
-            return .addressChanged(observed: address, previous: established.reading)
+    /// Запись о проверке адреса: трассы сервисов, согласованный адрес, причина неудачи.
+    /// «Расхождение» и «недостаточно» — неудача, поэтому плановая проверка оставляет их в журнале.
+    private func note(_ address: AddressCheckReport, trigger: CheckEvent.Trigger, outcome: CheckEvent.Outcome,
+                      fingerprint: String) {
+        onCheck(CheckEvent(
+            date: now(), trigger: trigger, outcome: outcome, fingerprint: fingerprint,
+            durationMilliseconds: address.durationMilliseconds, ip: address.agreedAddress,
+            services: address.traces, detail: address.failureDetail
+        ))
+    }
+
+    /// Что вышло из ответа ipinfo с учётом проверки адреса.
+    ///
+    /// ipinfo ответил, а сервисы адреса не дали согласия, и он назвал адрес полного запомненного
+    /// чтения — `.degraded`: тот же адрес — тот же выход, цели работают, но зелёный тут врал бы.
+    /// ipinfo молчит, а сервисы согласились на адрес, которого у чтения нет, — `.addressChanged`:
+    /// страна не проверена, прошлое чтение к новому адресу не относится. Путь значения не имеет:
+    /// тот же адрес означает тот же выход и после смены интерфейса.
+    private func admissibleOutcome(of report: GeoProbeReport, agreement: AddressAgreement) -> GeoOutcome {
+        switch report.outcome {
+        case .resolved(let reading):
+            if case .insufficient = agreement, let established, established.isComplete,
+               established.reading.ip == reading.ip {
+                return .degraded(previous: established.reading, detail: "сервисы адреса не ответили")
+            }
+            return .resolved(reading)
+        case .unavailable(let detail):
+            if case .agreed(let agreed) = agreement, let established, established.reading.ip != agreed {
+                return .addressChanged(observed: agreed, previous: established.reading)
+            }
+            return .unavailable(detail)
+        case .degraded, .addressChanged:
+            return report.outcome
         }
-        return .degraded(previous: established.reading, detail: detail)
     }
 
     /// Фаза уходит наружу, когда есть эффект, фаза сменилась или цели не работают.

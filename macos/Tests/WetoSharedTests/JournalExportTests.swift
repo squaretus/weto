@@ -83,6 +83,32 @@ final class JournalExportTests: XCTestCase {
         XCTAssertTrue(text.contains("\"hasIPInfoToken\" : true"), "но факт наличия токена полезен")
     }
 
+    /// Сервисы адреса в выгрузке: URL целиком, имя секретного заголовка и маска вместо его значения.
+    func test_address_services_reach_the_export_with_secret_values_masked() throws {
+        settings.addIPService(
+            IPService.custom(
+                name: "myip", url: "https://myip.example/ip?v=4", jsonField: "data.ip",
+                headers: [
+                    IPServiceHeader(name: "Accept", value: "text/plain"),
+                    IPServiceHeader(name: "X-Key", secret: true),
+                ]
+            ),
+            secretValues: ["X-Key": "k3y-value-77"]
+        )
+
+        let export = JournalExporter.make(settings: settings, events: [event()])
+        let text = String(data: try export.encoded(), encoding: .utf8) ?? ""
+
+        XCTAssertEqual(export.settings.ipServices.map(\.name), ["geojs", "myip"])
+        let myip = try XCTUnwrap(export.settings.ipServices.last)
+        XCTAssertEqual(myip.url, "https://myip.example/ip?v=4")
+        XCTAssertEqual(myip.jsonField, "data.ip")
+        XCTAssertEqual(myip.headers.map(\.name), ["Accept", "X-Key"])
+        XCTAssertEqual(myip.headers.map(\.value), ["text/plain", "••••"])
+        XCTAssertEqual(myip.headers.map(\.secret), [false, true])
+        XCTAssertFalse(text.contains("k3y-value-77"), "значение секретного заголовка в файл не попадает")
+    }
+
     /// Разбор «почему завершились цели» начинается с этих полей, поэтому они
     /// обязаны переживать сериализацию.
     func test_diagnostics_survive_the_round_trip() throws {

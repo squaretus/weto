@@ -126,10 +126,14 @@ public struct Maintenance {
 
         remove(journalsDirectory, as: .removeJournals, into: &result)
 
-        switch secrets.write(nil, account: "token") {
-        case .success:
+        // Значения секретных заголовков сервисов адреса — та же защищённая запись, что и токен:
+        // стираются вместе с ним, одним шагом.
+        let tokenErased = secrets.write(nil, account: "token")
+        let headersErased = secrets.write(nil, account: Constants.ipServiceSecretsAccount)
+        switch (tokenErased, headersErased) {
+        case (.success, .success):
             result.completed.append(.removeToken)
-        case .failure(let error):
+        case (.failure(let error), _), (_, .failure(let error)):
             result.failures.append((.removeToken, error.displayText))
         }
 

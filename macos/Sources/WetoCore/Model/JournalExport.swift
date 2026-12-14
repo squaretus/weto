@@ -12,7 +12,8 @@ public struct JournalExport: Codable, Equatable, Sendable {
     /// Версия 2: рядом с завершениями появились проверки.
     /// Версия 3: записи паузы, происхождение показаний, фазы запроса, matchedBy.
     /// Версия 4: matchBases пополнился shell — записи шелла в плане паузы.
-    public static let currentSchemaVersion = 4
+    /// Версия 5: сервисы адреса — `settings.ipServices` и повод проверки `addressChanged`.
+    public static let currentSchemaVersion = 5
 
     public let schemaVersion: Int
     public let exportedAt: Date
@@ -51,6 +52,10 @@ public struct JournalExport: Codable, Equatable, Sendable {
         /// Признак «задан ли» при этом полезен — без него отказ ipinfo не объяснить.
         public let hasIPInfoToken: Bool
 
+        /// Сервисы адреса. Имя заголовка законно в выгрузке, значение секретного —
+        /// нет: там всегда `IPServiceExport.Header.maskedValue`.
+        public let ipServices: [IPServiceExport]
+
         public init(
             isEnabled: Bool,
             vpnAppRule: String?,
@@ -59,8 +64,10 @@ public struct JournalExport: Codable, Equatable, Sendable {
             blockedIPRanges: [String],
             allowedCountries: [String],
             allowedIPRanges: [String],
-            hasIPInfoToken: Bool
+            hasIPInfoToken: Bool,
+            ipServices: [IPServiceExport] = []
         ) {
+            self.ipServices = ipServices
             self.isEnabled = isEnabled
             self.vpnAppRule = vpnAppRule
             self.targets = targets
@@ -69,6 +76,40 @@ public struct JournalExport: Codable, Equatable, Sendable {
             self.allowedCountries = allowedCountries.sorted()
             self.allowedIPRanges = allowedIPRanges
             self.hasIPInfoToken = hasIPInfoToken
+        }
+    }
+
+    public struct IPServiceExport: Codable, Equatable, Sendable {
+
+        public struct Header: Codable, Equatable, Sendable {
+            /// Вместо значения секретного заголовка.
+            public static let maskedValue = "••••"
+
+            public let name: String
+            public let value: String
+            public let secret: Bool
+
+            public init(_ header: IPServiceHeader) {
+                name = header.name
+                secret = header.secret
+                value = header.secret ? Self.maskedValue : (header.value ?? "")
+            }
+        }
+
+        public let name: String
+        public let url: String
+        public let jsonField: String?
+        public let enabled: Bool
+        public let builtin: Bool
+        public let headers: [Header]
+
+        public init(_ service: IPService) {
+            name = service.name
+            url = service.url
+            jsonField = service.field
+            enabled = service.enabled
+            builtin = service.builtin
+            headers = service.headers.map(Header.init)
         }
     }
 

@@ -21,8 +21,9 @@ struct CLIEnvironment {
     var guardProcess: GuardProcessSignaling
     var appDetector: WetoAppDetecting
     var output: CLIOutput
-    /// Строка токена из stdin — для `token set` без аргумента.
-    var readSecretLine: () -> String?
+    /// Строка из stdin без эха на терминале; аргумент — приглашение. Токен ipinfo
+    /// для `token set` без аргумента и значения секретных заголовков сервисов адреса.
+    var readSecretLine: (String) -> String?
     var now: () -> Date
     var executablePath: () -> String?
     var uid: uid_t
@@ -42,6 +43,8 @@ struct CLIEnvironment {
     var updateSource: UpdateSource
     var unpacker: ArchiveUnpacking = TarUnpacker()
     var replacer: ExecutableReplacing = FileExecutableReplacer()
+    /// Сервисы адреса: `ipservice add` и `test` спрашивают их, ipinfo не трогая.
+    var ipChecker: IPChecking
     /// Разовая проба для `check`, когда охрана не запущена.
     var makeProbe: (SettingsStore) -> GeoProbing
     var locator: ProcessLocating
@@ -80,7 +83,7 @@ struct CLIEnvironment {
             guardProcess: KernelGuardProcess(),
             appDetector: WetoAppProcessDetector(locator: ProcessRegistry()),
             output: output,
-            readSecretLine: SecretInput.readLine,
+            readSecretLine: SecretInput.readLine(prompt:),
             now: Date.init,
             executablePath: { Bundle.main.executablePath },
             uid: getuid(),
@@ -89,6 +92,7 @@ struct CLIEnvironment {
             updateSource: UpdateSource(
                 fetcher: URLSessionHTTPFetcher(timeout: 60), currentVersion: CommandParser.version
             ),
+            ipChecker: IPChecker(),
             makeProbe: { settings in
                 GeoProbe(
                     fetcher: URLSessionHTTPFetcher(),
@@ -126,7 +130,11 @@ final class CLI {
         // Аргументы — как введены, по канону: подсказку копируют и добавляют sudo.
         // Исключение — токен: подсказка уходит на экран и в логи, а `sudo weto token set`
         // без значения прочитает его из stdin.
-        if case .tokenSet = command { return systemInstallHint(command.invocation) }
+        // Так же сервис адреса: в значении обычного заголовка тоже бывает ключ.
+        switch command {
+        case .tokenSet, .ipServiceAdd: return systemInstallHint(command.invocation)
+        default: break
+        }
         return systemInstallHint(env.arguments.isEmpty ? command.invocation : env.arguments.joined(separator: " "))
     }
 
@@ -182,6 +190,12 @@ final class CLI {
             out("Токен ipinfo: \(settings.ipinfoToken.isEmpty ? "не задан" : "задан")")
             return ExitCode.success
         case .journal(let json): return journal(json: json)
+        case .ipServiceList: return ipServiceList()
+        case .ipServiceAdd(let service): return ipServiceAdd(service)
+        case .ipServiceTest(let name): return ipServiceTest(name)
+        case .ipServiceOn(let name): return ipServiceSwitch(name, enabled: true)
+        case .ipServiceOff(let name): return ipServiceSwitch(name, enabled: false)
+        case .ipServiceRemove(let name): return ipServiceRemove(name)
         case .serviceInstall: return serviceInstall()
         case .serviceUninstall: return serviceUninstall()
         case .serviceStatus: return serviceStatus()
@@ -516,7 +530,7 @@ final class CLI {
     // MARK: - Токен
 
     private func tokenSet(_ value: String?) -> Int32 {
-        guard let raw = value ?? env.readSecretLine() else {
+        guard let raw = value ?? env.readSecretLine("Токен ipinfo: ") else {
             err("токен не прочитан из stdin")
             return ExitCode.usage
         }
@@ -544,6 +558,146 @@ final class CLI {
             err(error.displayText)
             return ExitCode.failure
         }
+    }
+
+    // MARK: - Сервисы адреса
+
+    private func ipServiceExit(_ error: IPServiceListError) -> Int32 {
+        switch error {
+        case .emptyName, .invalidURL: return ExitCode.usage
+        default: return ExitCode.failure
+        }
+    }
+
+    /// Опорный адрес проверки: адрес запомненного чтения работающей охраны, а без неё —
+    /// согласованный адрес действующих сервисов. Опоры нет — `nil`: сравнивать не с чем.
+    private func referenceAddress() -> String? {
+        if let ip = liveStatus()?.reading?.ip { return ip }
+        let checker = env.ipChecker
+        let requests = settings.activeIPServiceRequests
+        let readings = Self.waitFor { await checker.check(requests) }
+        return AddressCheckReport(readings: readings, checkedAt: env.now()).agreedAddress
+    }
+
+    /// Ответ сервиса так, как его видно пользователю: код и время, тело, вывод проверки.
+    private func showServiceCheck(_ reading: IPServiceReading, reference: String?) -> IPServiceVerdict {
+        let trace = reading.trace
+        let milliseconds = trace?.durationMilliseconds ?? 0
+        if let code = trace?.httpStatus {
+            out("Ответ: \(code) за \(milliseconds) мс")
+        } else {
+            out("Ответа нет: \(trace?.failure ?? "запрос не дошёл") (\(milliseconds) мс)")
+        }
+        if let body = trace?.body?.trimmingCharacters(in: .whitespacesAndNewlines), !body.isEmpty {
+            out("Тело: \(String(body.prefix(GeoServiceTrace.bodyLimit)))")
+        }
+        let verdict = AddressCheck.verdict(of: reading.answer, reference: reference)
+        out(verdict.text)
+        return verdict
+    }
+
+    private func askService(_ request: IPServiceRequest) -> IPServiceReading? {
+        let checker = env.ipChecker
+        return Self.waitFor { await checker.check([request]) }.first
+    }
+
+    private func ipServiceList() -> Int32 {
+        let last = liveStatus()?.addressCheck
+        let services = settings.ipServices
+        let width = services.map { $0.name.count }.max() ?? 0
+        for service in services {
+            let pad = String(repeating: " ", count: width - service.name.count)
+            var line = "\(service.enabled ? "вкл " : "выкл")  \(service.name)\(pad)  \(service.url)"
+            line += service.field.map { "  поле \($0)" } ?? "  весь ответ"
+            if let address = last?.address(of: service.name) { line += "  \(address)" }
+            if !service.headers.isEmpty { line += "  заголовков: \(service.headers.count)" }
+            out(line)
+        }
+        out("Согласие: \(AddressCheck.consensusText(activeCount: settings.activeIPServices.count))")
+        return ExitCode.success
+    }
+
+    private func ipServiceAdd(_ new: NewIPService) -> Int32 {
+        let field = new.field.flatMap { $0.trimmingCharacters(in: .whitespaces).isEmpty ? nil : $0 }
+        let service = IPService.custom(
+            name: new.name.trimmingCharacters(in: .whitespaces),
+            url: new.url.trimmingCharacters(in: .whitespaces),
+            jsonField: field,
+            headers: new.headers.map { IPServiceHeader(name: $0.name, value: $0.value, secret: false) }
+                + new.secretHeaders.map { IPServiceHeader(name: $0, value: nil, secret: true) }
+        )
+
+        // Имя, адрес и дубль — до любого запроса: сеть ради заведомого отказа не нужна.
+        var probe = IPServiceList(stored: settings.ipServices)
+        if case .failure(let error) = probe.add(service) {
+            err(error.displayText)
+            return ipServiceExit(error)
+        }
+
+        var secrets: [String: String] = [:]
+        for name in new.secretHeaders {
+            let line = env.readSecretLine("Значение заголовка \(name): ")?.trimmingCharacters(in: .newlines) ?? ""
+            guard !line.isEmpty else {
+                err("нет значения заголовка \(name): передайте его строкой на стандартном вводе")
+                return ExitCode.usage
+            }
+            secrets[name] = line
+        }
+
+        var headers = Dictionary(new.headers.map { ($0.name, $0.value) }, uniquingKeysWith: { _, last in last })
+        headers.merge(secrets) { _, secret in secret }
+        guard let reading = askService(IPServiceRequest(service: service, headers: headers)) else {
+            err("Сервис не добавлен.")
+            return ExitCode.failure
+        }
+        let verdict = showServiceCheck(reading, reference: referenceAddress())
+        guard verdict.isAcceptable else {
+            err("Сервис не добавлен.")
+            return ExitCode.failure
+        }
+        if case .failure(let error) = settings.addIPService(service, secretValues: secrets) {
+            err(error.displayText)
+            err("Сервис не добавлен.")
+            return ExitCode.failure
+        }
+        out("Сервис \(service.name) добавлен и включён.")
+        return ExitCode.success
+    }
+
+    private func ipServiceTest(_ name: String) -> Int32 {
+        guard let service = settings.ipService(named: name) else {
+            err(IPServiceListError.notFound.displayText)
+            return ExitCode.failure
+        }
+        guard let reading = askService(settings.ipServiceRequest(for: service)) else { return ExitCode.failure }
+        return showServiceCheck(reading, reference: referenceAddress()).isAcceptable
+            ? ExitCode.success : ExitCode.failure
+    }
+
+    private func ipServiceSwitch(_ name: String, enabled: Bool) -> Int32 {
+        guard let service = settings.ipService(named: name) else {
+            err(IPServiceListError.notFound.displayText)
+            return ExitCode.failure
+        }
+        if case .failure(let error) = settings.setIPServiceEnabled(service.id, enabled) {
+            err(error.displayText)
+            return ipServiceExit(error)
+        }
+        out("Сервис \(service.name) \(enabled ? "включён" : "выключен")")
+        return ExitCode.success
+    }
+
+    private func ipServiceRemove(_ name: String) -> Int32 {
+        guard let service = settings.ipService(named: name) else {
+            err(IPServiceListError.notFound.displayText)
+            return ExitCode.failure
+        }
+        if case .failure(let error) = settings.removeIPService(service.id) {
+            err(error.displayText)
+            return ipServiceExit(error)
+        }
+        out("Сервис \(service.name) удалён.")
+        return ExitCode.success
     }
 
     // MARK: - Статус и проверка
@@ -619,25 +773,42 @@ final class CLI {
         let snapshot = settledSnapshot()
         let tunnel = VPNTunnelStatus(chosen: settings.vpnTunnel, snapshot: snapshot)
         let app = vpnAppStatus()
+        // Как у охраны: сначала сервисы адреса. Разошлись — полная проба не нужна, цели встали бы.
+        let checker = env.ipChecker
+        let requests = settings.activeIPServiceRequests
+        let now = env.now()
+        let addressCheck = Self.waitFor {
+            AddressCheckReport(readings: await checker.check(requests), checkedAt: now)
+        }
+        var disagreement: [AddressGroup]?
+        if case .disagreed(let groups) = addressCheck.agreement { disagreement = groups }
+
         let probe = env.makeProbe(settings)
-        let report = Self.waitFor { await probe.probe() }
-        let decision = GuardPolicy.decide(GuardSignals(
-            isEnabled: settings.isEnabled, vpn: app, tunnel: tunnel, geo: report.outcome, config: settings.guardConfig
-        ))
+        let report = disagreement == nil ? Self.waitFor { await probe.probe() } : nil
+        let decision: GuardDecision
+        if let disagreement {
+            decision = .unproven(.ipServicesDisagree(disagreement))
+        } else {
+            decision = GuardPolicy.decide(GuardSignals(
+                isEnabled: settings.isEnabled, vpn: app, tunnel: tunnel,
+                geo: report?.outcome ?? .unavailable(""), config: settings.guardConfig
+            ))
+        }
 
         out(StatusText.notRunning)
         out("Проверка в этом процессе — цели не трогаются:")
         out("Вердикт:  " + (settings.targets.isEmpty
             ? "цели не выбраны — охрана ничего не завершает"
             : Self.decisionText(decision)))
+        if disagreement != nil { out(StatusText.row("Адрес", GuardStatus.AddressCheckStatus(addressCheck).text)) }
 
         let reading: GuardStatus.Reading?
-        if case .resolved(let value) = report.outcome {
+        if let report, case .resolved(let value) = report.outcome {
             reading = GuardStatus.Reading(ip: value.ip, country: value.primaryCountry,
                                           confirmedCountry: value.confirmedCountry,
                                           confirmSource: value.confirmSource?.rawValue)
         } else {
-            reading = report.ip.map { GuardStatus.Reading(ip: $0, country: nil, confirmedCountry: nil, confirmSource: nil) }
+            reading = report?.ip.map { GuardStatus.Reading(ip: $0, country: nil, confirmedCountry: nil, confirmSource: nil) }
         }
         let vpn = GuardStatus.vpn(
             appRule: settings.vpnAppRule, appName: settings.vpnAppRule.map(displayName), appStatus: app,
@@ -888,10 +1059,11 @@ final class CLI {
 /// Чтение токена из stdin. С терминала — без эха: токен не должен остаться
 /// ни в истории шелла, ни на экране.
 enum SecretInput {
-    static func readLine() -> String? {
+    /// Без терминала — строка со стандартного ввода; с терминала — приглашение и ввод без эха.
+    static func readLine(prompt: String) -> String? {
         guard isatty(STDIN_FILENO) == 1 else { return Swift.readLine(strippingNewline: true) }
         var buffer = [CChar](repeating: 0, count: 512)
-        guard readpassphrase("Токен ipinfo: ", &buffer, buffer.count, RPP_ECHO_OFF) != nil else { return nil }
+        guard readpassphrase(prompt, &buffer, buffer.count, RPP_ECHO_OFF) != nil else { return nil }
         return String(cString: buffer)
     }
 }

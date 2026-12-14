@@ -12,7 +12,23 @@ enum VPNKindHint: Equatable {
 
 /// Объект команды — первое слово грамматики `weto <объект> <действие> [значение]`.
 enum CommandObject: String, CaseIterable, Equatable {
-    case target, vpn, blacklist, whitelist, timeout, token, service, update
+    case target, vpn, blacklist, whitelist, timeout, token, ipservice, service, update
+}
+
+/// Сервис адреса из `ipservice add`: что задал пользователь, до проверки.
+struct NewIPService: Equatable {
+    struct Header: Equatable {
+        let name: String
+        let value: String
+    }
+
+    var name: String
+    var url: String
+    var field: String? = nil
+    /// Обычные заголовки: имя и значение.
+    var headers: [Header] = []
+    /// Секретные: только имена, значения придут со стандартного ввода по порядку.
+    var secretHeaders: [String] = []
 }
 
 /// Команда терминальной версии. Набор и написание общие с Linux.
@@ -41,6 +57,12 @@ enum Command: Equatable {
     case tokenSet(String?)
     case tokenClear
     case tokenShow
+    case ipServiceList
+    case ipServiceAdd(NewIPService)
+    case ipServiceTest(String)
+    case ipServiceOn(String)
+    case ipServiceOff(String)
+    case ipServiceRemove(String)
     case serviceInstall
     case serviceUninstall
     case serviceStatus
@@ -96,6 +118,19 @@ extension Command {
         case .tokenSet: return "token set"
         case .tokenClear: return "token clear"
         case .tokenShow: return "token show"
+        case .ipServiceList: return "ipservice list"
+        case .ipServiceAdd(let service):
+            // Значения заголовков в подсказку не попадают: она печатается на экран и уходит
+            // в логи, а в обычном заголовке тоже бывает ключ.
+            var text = "ipservice add \(Self.quoted(service.name)) \(Self.quoted(service.url))"
+            if let field = service.field { text += " --field \(Self.quoted(field))" }
+            for header in service.headers { text += " --header \(Self.quoted(header.name))=<значение>" }
+            for name in service.secretHeaders { text += " --secret-header \(Self.quoted(name))" }
+            return text
+        case .ipServiceTest(let name): return "ipservice test \(Self.quoted(name))"
+        case .ipServiceOn(let name): return "ipservice on \(Self.quoted(name))"
+        case .ipServiceOff(let name): return "ipservice off \(Self.quoted(name))"
+        case .ipServiceRemove(let name): return "ipservice remove \(Self.quoted(name))"
         case .serviceInstall: return "service install"
         case .serviceUninstall: return "service uninstall"
         case .serviceStatus: return "service status"
@@ -127,7 +162,7 @@ extension Command {
     var marksSystemInstall: Bool {
         switch self {
         case .run, .serviceInstall, .targetAdd, .targetRemove, .vpnSet, .vpnClear, .geoAdd, .geoRemove,
-             .timeoutSet, .tokenSet, .tokenClear:
+             .timeoutSet, .tokenSet, .tokenClear, .ipServiceAdd, .ipServiceOn, .ipServiceOff, .ipServiceRemove:
             return true
         default:
             return false
@@ -211,6 +246,7 @@ enum CommandParser {
         case .whitelist: parsed = geoList(action, tail, kind: .allowed)
         case .timeout: parsed = timeout(action, tail)
         case .token: parsed = token(action, tail)
+        case .ipservice: parsed = ipService(action, tail)
         case .service: parsed = service(action, tail)
         case .update: parsed = update(action, tail)
         }
@@ -305,6 +341,48 @@ enum CommandParser {
         }
     }
 
+    private static func ipService(_ action: String, _ tail: [String]) -> Result<Command, UsageError>? {
+        switch action {
+        case "list": return none(tail, .ipServiceList)
+        case "add": return ipServiceAdd(tail)
+        case "test": return single(tail, what: "имя сервиса").map(Command.ipServiceTest)
+        case "on": return single(tail, what: "имя сервиса").map(Command.ipServiceOn)
+        case "off": return single(tail, what: "имя сервиса").map(Command.ipServiceOff)
+        case "remove": return single(tail, what: "имя сервиса").map(Command.ipServiceRemove)
+        default: return nil
+        }
+    }
+
+    /// `add <имя> <url> [--field <путь>] [--header <Имя>=<значение>]... [--secret-header <Имя>]...`
+    private static func ipServiceAdd(_ tail: [String]) -> Result<Command, UsageError> {
+        guard tail.count >= 2 else { return .failure(UsageError(message: "не указано: имя и адрес сервиса")) }
+        var service = NewIPService(name: tail[0], url: tail[1])
+        var flags = tail.dropFirst(2).makeIterator()
+        while let flag = flags.next() {
+            guard let value = flags.next() else { return .failure(UsageError(message: "у \(flag) нет значения")) }
+            switch flag {
+            case "--field":
+                service.field = value
+            case "--header":
+                let parts = value.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                let name = parts.first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+                guard parts.count == 2, !name.isEmpty else {
+                    return .failure(UsageError(message: "заголовок задаётся как Имя=значение"))
+                }
+                service.headers.append(.init(name: name, value: String(parts[1])))
+            case "--secret-header":
+                let name = value.trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty else {
+                    return .failure(UsageError(message: "у --secret-header нет имени заголовка"))
+                }
+                service.secretHeaders.append(name)
+            default:
+                return .failure(UsageError(message: "неизвестный флаг \(flag)"))
+            }
+        }
+        return .success(.ipServiceAdd(service))
+    }
+
     private static func service(_ action: String, _ tail: [String]) -> Result<Command, UsageError>? {
         switch action {
         case "install": return none(tail, .serviceInstall)
@@ -337,6 +415,7 @@ enum CommandParser {
         .whitelist: "weto whitelist — белый список: если не пуст, выход обязан в него попасть",
         .timeout: "weto timeout — сколько цели стоят на паузе в ожидании подтверждения",
         .token: "weto token — токен ipinfo",
+        .ipservice: "weto ipservice — сервисы адреса: откуда охрана каждые 5 секунд узнаёт внешний IPv4",
         .service: "weto service — охрана сервисом launchd",
         .update: "weto update — обновление weto из релизов GitHub",
     ]
@@ -373,8 +452,20 @@ enum CommandParser {
             "  weto token set [<токен>]          без аргумента — читает строку из stdin (не светить токен в истории)",
             "  weto token clear",
         ],
+        .ipservice: [
+            "  weto ipservice list               сервисы, их состояние, последний адрес и согласие",
+            "  weto ipservice add <имя> <url> [--field <путь>] [--header <Имя>=<значение>]... [--secret-header <Имя>]...",
+            "                                    сначала проверяет сервис и добавляет, только если он годится;",
+            "                                    --field — путь к полю JSON через точку (без него весь ответ — адрес);",
+            "                                    значения --secret-header читаются из stdin по строке на флаг",
+            "                                    (с терминала — без эха)",
+            "  weto ipservice test <имя>         проверить сервис, ничего не меняя",
+            "  weto ipservice on <имя>",
+            "  weto ipservice off <имя>          последний активный выключить нельзя",
+            "  weto ipservice remove <имя>       встроенный geojs удалить нельзя",
+        ],
         .service: [
-            "  weto service install              от root — на всю машину (LaunchDaemon), иначе — для пользователя",
+            "  weto service install            от root — на всю машину (LaunchDaemon), иначе — для пользователя",
             "  weto service uninstall",
             "  weto service status",
         ],
@@ -409,6 +500,7 @@ enum CommandParser {
       weto whitelist list | add <страна|IP|CIDR> | remove <запись>
       weto timeout   show | set <1|2|5|10>
       weto token     show | set [<токен>] | clear
+      weto ipservice list | add <имя> <url> | test <имя> | on <имя> | off <имя> | remove <имя>
 
     Установка:
       weto service   install | uninstall | status

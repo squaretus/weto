@@ -221,11 +221,10 @@ struct StatusPopupView: View {
     /// Пока пробы не было (холодный старт, VPN не поднят) показывать нечего, кроме
     /// последнего известного чтения; дальше говорит отчёт последней пробы.
     private var lines: [StatusLine] {
-        if let report = coordinator.guardVM.lastReport {
-            return StatusPresentation.lines(for: coordinator.guardVM.phase, report: report)
-        }
-        return StatusPresentation.lines(
+        StatusPresentation.lines(
             for: coordinator.guardVM.phase,
+            report: coordinator.guardVM.lastReport,
+            addressCheck: coordinator.guardVM.lastAddressCheck,
             reading: coordinator.guardVM.lastReading
         )
     }
@@ -234,8 +233,10 @@ struct StatusPopupView: View {
         VStack(alignment: .leading, spacing: 2) {
             ForEach(lines) { line in
                 HStack(spacing: WetoTokens.space2) {
-                    Text(verbatim: "\(line.key):")
-                        .foregroundStyle(WetoTokens.faint.resolve(scheme))
+                    if !line.key.isEmpty {
+                        Text(verbatim: "\(line.key):")
+                            .foregroundStyle(WetoTokens.faint.resolve(scheme))
+                    }
                     Text(line.value)
                         .foregroundStyle(WetoTokens.dim.resolve(scheme))
                 }

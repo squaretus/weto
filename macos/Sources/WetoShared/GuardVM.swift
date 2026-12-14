@@ -43,6 +43,14 @@ public final class GuardVM {
     /// Что ответил каждый сервис в последней пробе — материал попапа.
     public private(set) var lastReport: GeoProbeReport?
 
+    /// Итог последней проверки адреса: что назвал каждый сервис и к чему они пришли.
+    public private(set) var lastAddressCheck: AddressCheckReport?
+
+    /// Время последней проверки — адреса или полной пробы: что свежее.
+    public var lastCheckedAt: Date? {
+        [lastAddressCheck?.checkedAt, lastReport?.checkedAt].compactMap { $0 }.max()
+    }
+
     /// Идёт проверка, запрошенная пользователем.
     public private(set) var isProbing = false
 
@@ -65,6 +73,7 @@ public final class GuardVM {
     @ObservationIgnored private let checkLog: CheckLogStore
     @ObservationIgnored private let snapshotReader: NetworkSnapshotReading
     @ObservationIgnored private let geoProbe: GeoProbing
+    @ObservationIgnored private let ipChecker: IPChecking
     @ObservationIgnored private let locator: ProcessLocating
     @ObservationIgnored private let resolver: TargetResolving
     @ObservationIgnored private let signaler: ProcessSignaling
@@ -157,6 +166,7 @@ public final class GuardVM {
         checkLog: CheckLogStore = CheckLogStore(storage: InMemoryCheckLog()),
         snapshotReader: NetworkSnapshotReading,
         geoProbe: GeoProbing,
+        ipChecker: IPChecking,
         locator: ProcessLocating,
         resolver: TargetResolving = TargetResolver(),
         signaler: ProcessSignaling,
@@ -177,6 +187,7 @@ public final class GuardVM {
         self.checkLog = checkLog
         self.snapshotReader = snapshotReader
         self.geoProbe = geoProbe
+        self.ipChecker = ipChecker
         self.locator = locator
         self.resolver = resolver
         self.signaler = signaler
@@ -203,11 +214,13 @@ public final class GuardVM {
             settings: settings,
             snapshotReader: snapshotReader,
             geoProbe: geoProbe,
+            ipChecker: ipChecker,
             debounceInterval: debounceInterval,
             now: now,
             vpnAppStatus: { [weak self] in self?.vpnAppStatus() ?? .notChosen },
             onPhase: { [weak self] phase, effect, origin in self?.apply(phase, effect: effect, origin: origin) },
             onReport: { [weak self] report in self?.receive(report) },
+            onAddressCheck: { [weak self] check in self?.lastAddressCheck = check },
             onCheck: { [weak self] check in self?.checkLog.record(check) }
         )
 
@@ -1310,7 +1323,8 @@ public final class GuardVM {
             vpnAppStatus: String(describing: vpnAppStatus()),
             // Происхождение приходит от контроллера: он один знает, чем принято решение.
             verdictOrigin: lastReading == nil ? nil : lastOrigin,
-            services: lastReport?.traces ?? [],
+            // Сперва проверка адреса: именно по ней охрана решила, спрашивать ли ipinfo.
+            services: (lastAddressCheck?.traces ?? []) + (lastReport?.traces ?? []),
             probedAt: lastReport?.checkedAt,
             appVersion: Constants.appVersion
         )

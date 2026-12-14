@@ -61,6 +61,7 @@ public final class AppCoordinator {
                 ),
                 token: { [box = settings.tokenBox] in box.value }
             ),
+            ipChecker: IPChecker(),
             locator: ProcessRegistry(),
             signaler: ProcessSignaler(),
             ledger: StoppedLedger(),

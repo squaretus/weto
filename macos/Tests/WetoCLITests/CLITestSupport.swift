@@ -11,6 +11,7 @@ final class BufferOutput: CLIOutput {
 
     func out(_ line: String) { lines.append(line) }
     func err(_ line: String) { errors.append(line) }
+    func reset() { lines = []; errors = [] }
 }
 
 /// Резолвер с заданным соответствием: что за записью стоит на диске,
@@ -176,6 +177,53 @@ final class SpyReplacer: ExecutableReplacing, @unchecked Sendable {
     }
 }
 
+/// Сервисы адреса без сети: ответ по точному адресу, запросы запоминаются
+/// вместе с заголовками. Мокается граница `HTTPFetching`, разбор ответа — настоящий.
+final class FakeIPServer: HTTPFetching, @unchecked Sendable {
+    private let lock = NSLock()
+    private var responses: [String: (status: Int, body: String, seconds: TimeInterval)] = [:]
+    private var stored: [(url: String, headers: [String: String])] = []
+
+    var requests: [(url: String, headers: [String: String])] {
+        lock.lock(); defer { lock.unlock() }
+        return stored
+    }
+
+    func serve(_ url: String, _ body: String, status: Int = 200, seconds: TimeInterval = 0.041) {
+        lock.lock(); responses[url] = (status, body, seconds); lock.unlock()
+    }
+
+    private func record(_ url: URL, _ headers: [String: String]) -> (status: Int, body: String, seconds: TimeInterval)? {
+        lock.lock(); defer { lock.unlock() }
+        stored.append((url.absoluteString, headers))
+        return responses[url.absoluteString]
+    }
+
+    func fetch(from url: URL, headers: [String: String]) async throws -> HTTPResponse {
+        guard let answer = record(url, headers) else { throw URLError(.timedOut) }
+        let response = HTTPResponse(data: Data(answer.body.utf8), statusCode: answer.status, duration: answer.seconds)
+        guard (200..<300).contains(answer.status) else {
+            throw HTTPFetchError(statusCode: answer.status, response: response)
+        }
+        return response
+    }
+}
+
+/// Строки со стандартного ввода по порядку; приглашения запоминаются.
+final class StdinQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String]
+    private(set) var prompts: [String] = []
+
+    init(_ lines: [String]) { self.lines = lines }
+
+    func next(prompt: String) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        prompts.append(prompt)
+        return lines.isEmpty ? nil : lines.removeFirst()
+    }
+}
+
 actor FixedProbe: GeoProbing {
     let report: GeoProbeReport
     init(_ report: GeoProbeReport) { self.report = report }
@@ -212,6 +260,15 @@ final class CLIHarness {
     ]
     var outgoing: OutgoingRoute? = OutgoingRoute(interface: "utun6", address: "198.18.0.1")
     var stdinLine: String?
+    /// Несколько строк ввода: значения секретных заголовков идут по строке на флаг.
+    var stdinLines: [String] = []
+    private(set) var stdin = StdinQueue([])
+    /// Сервисы адреса: встроенный отвечает адресом выхода, остальные — по заказу теста.
+    let ipServer: FakeIPServer = {
+        let server = FakeIPServer()
+        server.serve(Constants.geojsIPURL, "{\"ip\":\"203.0.113.28\"}")
+        return server
+    }()
     var probeReport = GeoProbeReport(
         ip: "203.0.113.28", ipinfo: .answered("KZ"), confirmation: .answered("KZ"),
         confirmSource: .freeipapi, hasNetworkPath: true, checkedAt: Date(timeIntervalSince1970: 1_800_000_000)
@@ -240,7 +297,8 @@ final class CLIHarness {
     var cli: CLI {
         let snapshot = NetworkSnapshot(outgoing: outgoing, upInterfaces: interfaces.map(\.name))
         let report = probeReport
-        let line = stdinLine
+        stdin = StdinQueue(stdinLines.isEmpty ? (stdinLine.map { [$0] } ?? []) : stdinLines)
+        let input = stdin
         let clock = now
         return CLI(env: CLIEnvironment(
             paths: paths,
@@ -253,7 +311,7 @@ final class CLIHarness {
             guardProcess: guardProcess,
             appDetector: StubAppDetector(isWetoAppRunning: false),
             output: output,
-            readSecretLine: { line },
+            readSecretLine: { input.next(prompt: $0) },
             now: { clock },
             executablePath: { "/usr/local/bin/weto" },
             uid: isRoot ? 0 : 501,
@@ -265,6 +323,7 @@ final class CLIHarness {
             updateSource: UpdateSource(fetcher: releases, currentVersion: version),
             unpacker: PassthroughUnpacker(),
             replacer: replacer,
+            ipChecker: IPChecker(fetcher: ipServer),
             makeProbe: { _ in FixedProbe(report) },
             locator: EmptyLocator(),
             checkTimeout: 0.3,

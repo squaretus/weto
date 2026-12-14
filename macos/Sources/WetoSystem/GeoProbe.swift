@@ -128,44 +128,9 @@ public actor GeoProbe: GeoProbing {
         headers: [String: String],
         using client: HTTPFetching
     ) async throws -> HTTPResponse {
-        do {
-            let answer = try await client.fetch(from: url, headers: headers)
-            traces.append(GeoServiceTrace(
-                service: service,
-                url: url.absoluteString,
-                httpStatus: answer.statusCode,
-                durationMilliseconds: Int((answer.duration * 1000).rounded()),
-                body: String(data: answer.data, encoding: .utf8),
-                phases: answer.phases
-            ))
-            return answer
-        } catch let failure as HTTPFetchError {
-            traces.append(GeoServiceTrace(
-                service: service,
-                url: url.absoluteString,
-                httpStatus: failure.statusCode,
-                durationMilliseconds: Int((failure.response.duration * 1000).rounded()),
-                body: String(data: failure.response.data, encoding: .utf8),
-                failure: GeoFailure(failure).displayText,
-                phases: failure.response.phases
-            ))
-            throw failure
-        } catch let transport as HTTPTransportError {
-            traces.append(GeoServiceTrace(
-                service: service,
-                url: url.absoluteString,
-                failure: GeoFailure(transport).displayText,
-                phases: transport.phases
-            ))
-            throw transport
-        } catch {
-            traces.append(GeoServiceTrace(
-                service: service,
-                url: url.absoluteString,
-                failure: GeoFailure(error).displayText
-            ))
-            throw error
-        }
+        let traced = await client.fetchTraced(service: service, url: url, headers: headers)
+        traces.append(traced.trace)
+        return try traced.result.get()
     }
 
     /// ipinfo молчит — спрашиваем единственный сервис, который отвечает про звонящего сам.

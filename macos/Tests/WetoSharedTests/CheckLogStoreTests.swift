@@ -90,6 +90,17 @@ final class CheckLogStoreTests: XCTestCase {
         XCTAssertEqual(CheckEvent.Outcome.ledgerUnreadable.rawValue, "ledgerUnreadable")
     }
 
+    /// Полная проба, начатая из-за смены адреса, — своя запись со своим поводом.
+    func test_a_probe_started_by_a_new_address_is_recorded_with_its_own_trigger() {
+        let log = store()
+
+        log.record(check(.addressChanged, .answered))
+
+        XCTAssertEqual(log.all.first?.trigger, .addressChanged)
+        XCTAssertEqual(CheckEvent.Trigger.addressChanged.rawValue, "addressChanged")
+        XCTAssertEqual(CheckEvent.Trigger.addressChanged.displayText, "сервисы адреса назвали новый адрес")
+    }
+
     func test_capacity_is_fifty_and_the_freshest_stay() {
         XCTAssertEqual(Constants.checkLogCapacity, 50)
 

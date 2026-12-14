@@ -6,7 +6,8 @@ public struct StatusLine: Equatable, Sendable, Identifiable {
     public let key: String
     public let value: String
 
-    public var id: String { key }
+    /// У строк расхождения ключ пустой, поэтому различает их ещё и значение.
+    public var id: String { "\(key)|\(value)" }
 
     public init(key: String, value: String) {
         self.key = key
@@ -72,12 +73,13 @@ public enum StatusPresentation {
                 evidence: exitDescription(reading),
                 next: "Дальше ничего делать не нужно"
             )
-        case .interference(let reading, let reason):
-            // Это ответ, а не тишина: резервный сервис назвал прежний адрес.
+        case .interference(let reading, _):
+            // Это ответ, а не тишина: ipinfo назвал прежний адрес, пока сервисы адреса молчали.
             // Считать тут нечего — отсчёта неудачных проб у охраны больше нет.
             return StatusExplanation(
-                title: phase.title, action: "Цели работают", evidence: reason.displayText,
-                next: "Адрес \(reading.ip) доказанно тот же — жду восстановления ipinfo"
+                title: phase.title, action: "Цели работают",
+                evidence: "Сервисы адреса не ответили, ipinfo назвал прежний адрес \(reading.ip)",
+                next: "Адрес \(reading.ip) доказанно тот же — жду ответа сервисов адреса"
             )
         case .paused(_, let reason):
             return StatusExplanation(
@@ -168,6 +170,77 @@ public enum StatusPresentation {
 
         lines.append(StatusLine(key: "Проверено", value: time(report.checkedAt, in: timeZone)))
         return lines
+    }
+
+    /// Строки с учётом проверки адреса: она идёт каждый такт, а полная проба — только
+    /// когда адрес новый, поэтому отчёт пробы может быть старше и описывать тот же адрес.
+    /// Без проверки адреса — прежние строки.
+    public static func lines(
+        for phase: GuardPhase,
+        report: GeoProbeReport?,
+        addressCheck: AddressCheckReport?,
+        reading: GeoReading? = nil,
+        timeZone: TimeZone = .current
+    ) -> [StatusLine] {
+        guard let addressCheck else {
+            if let report { return lines(for: phase, report: report, timeZone: timeZone) }
+            return lines(for: phase, reading: reading)
+        }
+        let known = knownReading(for: phase, reading: reading)
+        let checked = StatusLine(key: "Проверено", value: time(addressCheck.checkedAt, in: timeZone))
+        var lines: [StatusLine] = []
+
+        switch addressCheck.agreement {
+        case .agreed(let address):
+            lines.append(StatusLine(key: "IP", value: address))
+            var names = addressCheck.names(answering: address).joined(separator: ", ")
+            if !addressCheck.silentNames.isEmpty {
+                names += "; " + AddressCheck.silentText(addressCheck.silentNames)
+            }
+            lines.append(StatusLine(key: "Адрес", value: names))
+            lines += countryLines(for: address, report: report, known: known)
+        case .disagreed(let groups):
+            for (index, group) in groups.enumerated() {
+                lines.append(StatusLine(
+                    key: index == 0 ? "IP" : "",
+                    value: "\(group.address) — \(group.services.joined(separator: ", "))"
+                ))
+            }
+            lines.append(ipinfoLine(report: report, known: known))
+        case .insufficient:
+            if let ip = report?.ip {
+                lines.append(StatusLine(key: "IP", value: "\(ip) — ipinfo"))
+            }
+            lines.append(StatusLine(key: "Адрес", value: AddressCheck.silentText(addressCheck.silentNames)))
+            lines += countryLines(for: report?.ip, report: report, known: known)
+        }
+        lines.append(checked)
+        return lines
+    }
+
+    /// Страны — из отчёта пробы, если он про этот адрес, иначе из запомненного чтения.
+    private static func countryLines(for address: String?, report: GeoProbeReport?, known: GeoReading?) -> [StatusLine] {
+        if let report, report.ip != nil, report.ip == address {
+            return [
+                StatusLine(key: "ipinfo", value: text(for: report.ipinfo)),
+                StatusLine(key: report.confirmSource?.rawValue ?? confirmationLabel, value: text(for: report.confirmation)),
+            ]
+        }
+        if let known, known.ip == address {
+            return [
+                StatusLine(key: "ipinfo", value: known.primaryCountry),
+                StatusLine(key: known.confirmSource?.rawValue ?? confirmationLabel, value: known.confirmedCountry ?? missingValue),
+            ]
+        }
+        return [
+            StatusLine(key: "ipinfo", value: missingValue),
+            StatusLine(key: confirmationLabel, value: missingValue),
+        ]
+    }
+
+    private static func ipinfoLine(report: GeoProbeReport?, known: GeoReading?) -> StatusLine {
+        if let report { return StatusLine(key: "ipinfo", value: text(for: report.ipinfo)) }
+        return StatusLine(key: "ipinfo", value: known?.primaryCountry ?? missingValue)
     }
 
     private static func text(for outcome: GeoProbeReport.SourceOutcome) -> String {

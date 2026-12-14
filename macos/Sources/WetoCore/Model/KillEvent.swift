@@ -228,6 +228,9 @@ extension UnprovenReason {
         case .addressChanged(let observed): return "Адрес сменился на \(observed), страна не проверена"
         case .confirmationUnavailable: return "Подтверждающие сервисы недоступны"
         case .exitNotVerified(let cause): return "Выход ещё не проверен: \(cause.displayText)"
+        case .ipServicesDisagree(let groups):
+            let parts = groups.map { "\($0.services.joined(separator: ", ")) — \($0.address)" }
+            return "Сервисы адреса разошлись: " + parts.joined(separator: "; ")
         }
     }
 }

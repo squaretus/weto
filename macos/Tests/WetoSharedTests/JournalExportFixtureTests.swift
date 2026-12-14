@@ -92,6 +92,27 @@ final class JournalExportFixtureTests: XCTestCase {
             )
         }
         XCTAssertFalse(text.contains("очень-секретный-токен"))
+        XCTAssertFalse(text.contains("очень-секретный-ключ"), "значение секретного заголовка в файл не попадает")
+    }
+
+    /// Сервисы адреса в настройках выгрузки: имя заголовка законно, значение секретного — нет.
+    func test_address_services_are_exported_with_secret_values_masked() throws {
+        let settings = try XCTUnwrap(object["settings"] as? [String: Any])
+        let services = try XCTUnwrap(settings["ipServices"] as? [[String: Any]])
+        XCTAssertEqual(services.map { $0["name"] as? String }, ["geojs", "api"])
+
+        let api = try XCTUnwrap(services.last)
+        assertKeys(of: api, equal: ["name", "url", "jsonField", "enabled", "builtin", "headers"], at: "сервис адреса")
+        XCTAssertEqual(api["url"] as? String, "https://ip.example/v1?x=1", "адрес — целиком, с параметрами")
+        XCTAssertEqual(api["jsonField"] as? String, "data.ip")
+
+        let headers = try XCTUnwrap(api["headers"] as? [[String: Any]])
+        assertKeys(of: headers.first, equal: ["name", "value", "secret"], at: "заголовок")
+        XCTAssertEqual(headers.first?["value"] as? String, "открытое-значение")
+        XCTAssertEqual(headers.last?["name"] as? String, "Authorization")
+        XCTAssertEqual(headers.last?["secret"] as? Bool, true)
+        XCTAssertEqual(headers.last?["value"] as? String, "••••")
+        XCTAssertTrue(contract.checkTriggers.contains(CheckEvent.Trigger.addressChanged.rawValue))
     }
 
     /// Порядок записей одними именами ключей не ловится, а разъехался он именно
@@ -166,6 +187,16 @@ final class JournalExportFixtureTests: XCTestCase {
         settings.allowedCountryCodes = ["KZ"]
         settings.allowedIPRangeTexts = ["176.12.76.0/24"]
         settings.setIPInfoToken("очень-секретный-токен")
+        settings.addIPService(
+            IPService.custom(
+                name: "api", url: "https://ip.example/v1?x=1", jsonField: "data.ip",
+                headers: [
+                    IPServiceHeader(name: "X-Plain", value: "открытое-значение"),
+                    IPServiceHeader(name: "Authorization", secret: true),
+                ]
+            ),
+            secretValues: ["Authorization": "очень-секретный-ключ"]
+        )
 
         let event = KillEvent(
             episodeID: UUID(),
