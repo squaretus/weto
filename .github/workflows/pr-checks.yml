@@ -10,18 +10,22 @@ on:
 
 jobs:
   macos:
-    name: Build & Test (macOS ${{ matrix.arch }})
+    name: Build & Test (${{ matrix.check }})
     # Обе архитектуры проверяются здесь, а не только в релизе: Intel-пакет и Intel-архив
     # терминальной версии собираются на своём раннере, и поломка всплыла бы
     # в момент выпуска.
+    # Имя arm64-проверки — «Build & Test (macOS)» без архитектуры: по нему её требует
+    # правило ветки master, и переименованная проверка ждалась бы там вечно.
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: macos-26
             arch: arm64
+            check: macOS
           - runner: macos-26-intel
             arch: x86_64
+            check: macOS Intel
     runs-on: ${{ matrix.runner }}
     # Исходники macOS живут в macos/; относительные пути внутри скриптов
     # разрешаются от него же, поэтому сами скрипты правок не потребовали.
