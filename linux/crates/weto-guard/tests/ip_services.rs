@@ -314,26 +314,22 @@ const IPINFO_SAYS: &str = "198.51.100.99";
 
 /// Новый адрес по сервисам, и полная проба называет другой: провайдер выпустил
 /// ipinfo другим выходом, и какой адрес наш, неизвестно. Цели стоят, страна ipinfo
-/// в решение не идёт, а расхождение с ipinfo отдельной группой — в журнале проверок.
-/// Причина самой паузы остаётся первой — «Адрес сменился»: редьюсер заменяет
-/// только `ExitNotVerified`.
+/// в решение не идёт. Пауза, начатая сменой адреса, получает настоящую причину —
+/// `ipServicesDisagree` с ipinfo отдельной группой, и эпизод журнала называет её же.
 #[test]
-fn an_ipinfo_address_that_differs_from_the_services_keeps_the_targets_paused() {
+fn an_ipinfo_address_that_differs_from_the_services_pauses_with_the_disagreement() {
     let h = guarded();
 
     h.geo.moves_to_address(SERVICES_SAY);
     h.geo.ipinfo_names(IPINFO_SAYS);
     let phase = h.probe_now();
 
-    assert!(
-        matches!(
-            phase,
-            GuardPhase::Paused {
-                reason: UnprovenReason::AddressChanged { .. },
-                ..
-            }
-        ),
-        "{phase:?}"
+    let GuardPhase::Paused { reason, .. } = &phase else {
+        panic!("{phase:?}");
+    };
+    assert_eq!(
+        reason.display_text(),
+        "Сервисы адреса разошлись: geojs — 198.51.100.231; ipinfo — 198.51.100.99"
     );
     assert_eq!(h.world.signalled(ProcessSignal::Stop), vec![42]);
     assert!(h.world.signalled(ProcessSignal::Kill).is_empty());
@@ -341,6 +337,33 @@ fn an_ipinfo_address_that_differs_from_the_services_keeps_the_targets_paused() {
         h.world.signalled(ProcessSignal::Resume).is_empty(),
         "страна ipinfo про не тот адрес целей не возвращает"
     );
+    assert_eq!(
+        h.reporter.recorded().named_reasons,
+        ["Сервисы адреса разошлись: geojs — 198.51.100.231; ipinfo — 198.51.100.99"],
+        "эпизод журнала получил настоящую причину"
+    );
+}
+
+/// Пауза с отсчётом от смены адреса: расхождение его не перезапускает.
+#[test]
+fn the_disagreement_does_not_restart_the_pause_countdown() {
+    let h = guarded();
+    h.geo.moves_to_address(SERVICES_SAY);
+    h.geo.ipinfo_goes_silent(SERVICES_SAY);
+    let started = match h.probe_now() {
+        GuardPhase::Paused { since, .. } => since,
+        other => panic!("{other:?}"),
+    };
+
+    h.geo.everything_answers_again();
+    h.geo.ipinfo_names(IPINFO_SAYS);
+    let phase = h.probe_now();
+
+    let GuardPhase::Paused { since, reason } = phase else {
+        panic!("{phase:?}");
+    };
+    assert_eq!(since, started);
+    assert!(matches!(reason, UnprovenReason::IpServicesDisagree { .. }));
 }
 
 /// Холодный старт: запомненного чтения нет, пауза ждала ответа — и расхождение

@@ -338,6 +338,21 @@ impl GuardMachine {
                     };
                     GuardEffect::None
                 }
+                // Пауза начата сменой адреса («страна не проверена»), а полная проба
+                // назвала не тот адрес, что сервисы адреса: настоящая причина —
+                // расхождение, и она заменяет временную. Прочие «не доказано» причину
+                // смены адреса не заменяют: она остаётся самой точной. Отсчёт —
+                // от начала паузы.
+                GuardPhase::Paused {
+                    since,
+                    reason: UnprovenReason::AddressChanged { .. },
+                } if matches!(reason, UnprovenReason::IpServicesDisagree { .. }) => {
+                    self.phase = GuardPhase::Paused {
+                        since: *since,
+                        reason,
+                    };
+                    GuardEffect::None
+                }
                 // Стоим или уже завершили: непроверенность ничего не добавляет,
                 // потолок считает `Tick` от начала паузы.
                 GuardPhase::Paused { .. } | GuardPhase::Danger(_) => GuardEffect::None,

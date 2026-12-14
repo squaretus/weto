@@ -17,7 +17,7 @@ use weto_core::policy::{GuardDecision, UnprovenReason, UnsafeEvidence};
 
 /// Версия схемы, под которую написан раннер. Расхождение — отказ, а не молчаливый
 /// пропуск: иначе новая версия фикстур прогонялась бы старыми правилами.
-const SCHEMA_VERSION: u32 = 4;
+const SCHEMA_VERSION: u32 = 5;
 
 #[test]
 fn every_fixture_case_matches_the_machine() {

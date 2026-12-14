@@ -1275,7 +1275,9 @@ impl GuardController {
                 inner.pause.episode_reason = Some(Self::pause_reason_text(phase));
                 inner.pause.episode_awaits_answer = matches!(
                     phase.paused_reason(),
-                    Some(UnprovenReason::ExitNotVerified(_))
+                    Some(
+                        UnprovenReason::ExitNotVerified(_) | UnprovenReason::AddressChanged { .. }
+                    )
                 );
                 inner.pause.staleness = inner.pending_staleness.clone();
                 // Новое стояние — новое снятие паузы: pid, которым SIGCONT уходил
@@ -1356,7 +1358,14 @@ impl GuardController {
                 return;
             }
             let text = reason.display_text();
-            inner.pause.episode_awaits_answer = false;
+            // Эпизод, начатый сменой адреса, называет ту же причину уже сказанной:
+            // повторять её незачем, и ждать он продолжает — расхождение ещё может прийти.
+            if inner.pause.episode_reason.as_deref() == Some(text.as_str()) {
+                return;
+            }
+            // Смена адреса сама временная причина: после неё эпизод ещё ждёт ответа.
+            inner.pause.episode_awaits_answer =
+                matches!(reason, UnprovenReason::AddressChanged { .. });
             inner.pause.episode_reason = Some(text.clone());
             text
         };
