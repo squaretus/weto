@@ -287,6 +287,10 @@ in `WetoSystem`; everything that holds state lives in `WetoShared`.
   "work" in the app and fail in tests.
 - **`WetoUpdate.configuration` is the single place that names the repository and the daemon.**
   `Constants.githubRepoURL` is derived from it; a second copy of those strings is a bug.
+- **Architecture is a compile-time fact.** `MacArchitecture.current` (`#if arch(x86_64)`, raw values
+  = `uname -m`) feeds `WetoUpdate.assetNameTemplate(for:)` (`Weto-{version}.pkg` / `Weto-Intel-{version}.pkg`)
+  and `CLIUpdate.assetName(version:architecture:)`; binaries are never universal, so an Intel copy
+  updates only from Intel assets. Do not rename the arm64 package (see `runbooks/release.md`).
 - **`IPRange.contains` returns `false` for a family mismatch or unparsable input.** Errors are absent
   by design: an entry that survived `IPRange.init?` but is compared against the wrong family simply
   never matches, and no reason surfaces to the user.

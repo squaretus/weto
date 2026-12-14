@@ -33,13 +33,18 @@ version. **A release that is not signed is not published and is not installed an
    in a separate worktree/copy. It is not called from `build.sh` (the reverse: it calls
    `build.sh`), but CI runs it on every PR and push to `master` as the "Packaging contracts" step
    of `pr-checks.yml`, which also drags in `launch-agent-contract.sh` and every `build.sh` guard
-   below. A release therefore cannot be cut from a `master` that fails packaging.
+   below. A release therefore cannot be cut from a `master` that fails packaging. The script
+   names the expected package by `uname -m` and checks that `hostArchitectures`, the `WetoMenuBar`
+   executable and the `com.weto.helper` daemon in the payload are all the host's architecture;
+   Intel locally: `arch -x86_64 /bin/bash scripts/tests/build-artifact-contract.sh 9.9.8` from `macos/`.
 
 5. **Publish.** Push a tag `vX.Y.Z` on `master`. `.github/workflows/release.yml` validates the
    tag (`^[0-9]+\.[0-9]+\.[0-9]+$` after stripping `v`; a mismatch fails before any build), then:
-   - `macos` job (`macos-26`): `swift test`, `scripts/build.sh "$VERSION"` (PKG),
-     `scripts/make-cli.sh release "$VERSION"` (CLI archive); uploads `release_build/*.pkg` and
-     `release_build/cli/*.tar.gz`;
+   - `macos` job, a matrix of two native runners — `macos-26` (arm64) and `macos-26-intel`
+     (x86_64), `fail-fast: false`: `swift test`, `scripts/build.sh "$VERSION"` (PKG),
+     `scripts/make-cli.sh release "$VERSION"` (CLI archive); both scripts name their output by
+     `uname -m`; uploads `release_build/*.pkg` and `release_build/cli/*.tar.gz` as artifact
+     `macos-<arch>`;
    - `linux` jobs (x86_64, aarch64): lint, tests, `scripts/build.sh "$VERSION"` (app `.tar.zst` +
      static CLI `.tar.gz`), install contract, `shared/cli/tests/install-contract.sh`;
    - `windows` jobs (`windows-2025` x86_64, `windows-11-arm` aarch64): `cargo test` in
@@ -54,9 +59,9 @@ version. **A release that is not signed is not published and is not installed an
      `shared/release/signing-public-key.txt`.
 
 6. **Verify.** `GET /repos/squaretus/weto/releases/latest` returns the new `tag_name` and the
-   assets: `Weto-<v>.pkg`, `weto-<v>-{x86_64,aarch64}-linux.tar.zst`,
+   assets: `Weto-<v>.pkg` (arm64), `Weto-Intel-<v>.pkg`, `weto-<v>-{x86_64,aarch64}-linux.tar.zst`,
    `weto-<v>-{x86_64,aarch64}-windows-setup.exe`,
-   `weto-cli-<v>-linux-{x86_64,aarch64}.tar.gz`, `weto-cli-<v>-macos-arm64.tar.gz`,
+   `weto-cli-<v>-linux-{x86_64,aarch64}.tar.gz`, `weto-cli-<v>-macos-{arm64,x86_64}.tar.gz`,
    `SHA256SUMS`, `SHA256SUMS.sig` (64 bytes), `install.sh`. Then on a server:
    `curl -fsSL https://github.com/squaretus/weto/releases/latest/download/install.sh | sudo bash`
    and `weto version`.
@@ -115,10 +120,19 @@ are `pkgbuild` metadata carriers for the non-clearable `com.apple.provenance`; t
 land on disk at install time. <!-- generated, verify -->
 
 Installer UI comes from `macos/Resources/welcome.html` / `macos/Resources/conclusion.html` via the
-generated `_distribution.xml`: `customize="never"`, with `hostArchitectures` taken from the
-architecture of the staged `WetoMenuBar` executable, minimum OS `26.0`. SwiftPM builds a native
-binary, not a universal one: run `build.sh` on an Intel Mac for an x86_64 PKG and on Apple Silicon
-for an arm64 PKG. Editing installer copy means editing those two files.
+generated `_distribution.xml`: `customize="never"`, with `hostArchitectures` set to `uname -m`
+of the build host, minimum OS `26.0`. SwiftPM builds a native binary, not a universal one: run
+`build.sh` on an Intel Mac (or under Rosetta, `arch -x86_64 /bin/bash …`) for an x86_64 PKG and
+on Apple Silicon for an arm64 PKG; CI does it on `macos-26` and `macos-26-intel`. Editing
+installer copy means editing those two files.
+
+**Package names are a contract with released clients.** arm64 stays `Weto-<v>.pkg`; Intel is
+`Weto-Intel-<v>.pkg` (`build.sh` `PKG_NAME`, `WetoUpdate.assetNameTemplate(for:)`, the contract
+script, the README). Released versions up to v1.21.2 take the *first* asset ending in `.pkg`, and
+GitHub lists assets by name: `Weto-Intel-…` sorts after `Weto-<v>.pkg` under any ordering, whereas
+`Weto-<v>-x86_64.pkg` would sort before it (`-` < `.`) and old arm64 clients would download the
+Intel package. Never rename the arm64 package. Versions after v1.21.2 (with release-signature checks) choose by exact
+name, so a release that lacks the package of the client's architecture is "no `.pkg` asset" for it.
 
 ## Linux artifacts
 
@@ -167,14 +181,16 @@ at the bridge build (and `-p:Version` for the .exe); nothing tracked is edited.
 ## Terminal version assets
 
 - **Names are a contract** shared by `build.sh` / `make-cli.sh`, the workflow, `install.sh` and
-  `weto update`: `weto-cli-<v>-linux-<uname -m>.tar.gz`, `weto-cli-<v>-macos-arm64.tar.gz`, each
+  `weto update`: `weto-cli-<v>-linux-<uname -m>.tar.gz`, `weto-cli-<v>-macos-<uname -m>.tar.gz` (`arm64` or
+  `x86_64`; `CLIUpdate.assetName(version:architecture:)`, `MacArchitecture.current`), each
   with exactly one file `weto` in the root. Change one — change all four.
 - **gzip, not zstd**: a server may have no `zstd`. **Linux CLI is static musl**
   (`<arch>-unknown-linux-musl`, `musl-tools` + `rustup target add` in CI and `Dockerfile.dev`):
   a glibc binary from `ubuntu-24.04` needs `GLIBC_2.39` and fails on Debian 12 / Ubuntu 22.04.
   `build.sh` fails if `ldd` reports a dynamic binary. TLS is rustls (no libssl).
 - **macOS archive** is built with `COPYFILE_DISABLE=1 --no-mac-metadata --no-xattrs` and
-  `make-cli.sh` checks `tar -tzf` lists only `weto`; it also refuses a non-arm64 binary.
+  `make-cli.sh` checks `tar -tzf` lists only `weto`; it also refuses a binary whose `lipo -archs`
+  is not exactly the host architecture (a universal one included).
   Without a version (`dev`) no archive is built.
 - **`SHA256SUMS`** is the index, and its signature `SHA256SUMS.sig` is the trust anchor:
   `install.sh` finds the archive name in it (`releases/latest/download/` does not know the
@@ -185,9 +201,9 @@ at the bridge build (and `-p:Version` for the .exe); nothing tracked is edited.
   of the same release as the binaries. Its contract (`shared/cli/tests/install-contract.sh`, fake
   release over `file://`) runs in the Linux jobs of `pr-checks.yml` and `release.yml`; on macOS
   only locally (`bash shared/cli/tests/install-contract.sh`).
-- **No collision with the app updaters.** macOS app takes the first asset ending in `.pkg`; Linux
-  app matches the suffix `-<arch>-linux.tar.zst`. CLI archives end in `-linux-<arch>.tar.gz` /
-  `-macos-arm64.tar.gz` (arch and OS swapped, different compression), `SHA256SUMS` and
+- **No collision with the app updaters.** macOS app (versions after v1.21.2) takes the asset by its exact name,
+  `Weto-<v>.pkg` or `Weto-Intel-<v>.pkg`; Linux app matches the suffix `-<arch>-linux.tar.zst`.
+  CLI archives end in `-linux-<arch>.tar.gz` / `-macos-<arm64|x86_64>.tar.gz` (arch and OS swapped, different compression), `SHA256SUMS` and
   `install.sh` match neither. `ReleaseChecker` additionally skips the `weto-cli-` prefix
   (`CLI_ASSET_PREFIX`), kept as a belt.
 - **App-only releases are fine**: `weto update check` and the guard's daily check treat a release
@@ -198,8 +214,9 @@ at the bridge build (and `-p:Version` for the .exe); nothing tracked is edited.
 `UpdateController` polls `https://api.github.com/repos/squaretus/weto/releases/latest`
 every `UpdateFeedConfiguration.checkInterval` = 3600 s (1 h), and once at launch. `ReleaseParser.parse` strips a leading
 `v` from `tag_name`, compares with `SemanticVersion`, and takes as `downloadURL` the asset whose
-name is **exactly** `Weto-<version>.pkg` (`UpdateFeedConfiguration.assetNameTemplate`, built from
-the tag's version, not matched by suffix), plus `SHA256SUMS` and `SHA256SUMS.sig` as
+name is **exactly** `Weto-<version>.pkg` on arm64 or `Weto-Intel-<version>.pkg` on Intel
+(`UpdateFeedConfiguration.assetNameTemplate` = `WetoUpdate.assetNameTemplate(for: .current)`,
+built from the tag's version and the build's architecture, not matched by suffix), plus `SHA256SUMS` and `SHA256SUMS.sig` as
 `checksumsURL` / `signatureURL` — each falling back to `""`.
 
 Installation goes through the root daemon, and `UpdaterHelperProtocol.performUpdate` takes **no arguments**:
@@ -315,7 +332,7 @@ Every update path of every platform requires `SHA256SUMS.sig`: Ed25519 over the 
 ## Where logs / metrics
 
 - CI: GitHub Actions → workflows `Release` (tags `v*`) and `PR Checks` (`master` PRs/pushes).
-- Local build output: `macos/.build/release_build/` (`Weto-<version>.pkg`, `cli/weto-cli-<v>-macos-arm64.tar.gz`),
+- Local build output: `macos/.build/release_build/` (`Weto-<version>.pkg`, `cli/weto-cli-<v>-macos-<arm64|x86_64>.tar.gz`; on Intel the PKG is `Weto-Intel-<version>.pkg`),
   `macos/.build/app/Weto.app`, `macos/.build/cli/weto`; Linux `linux/target/release_build/` (`cli/` for the CLI).
 - Update daemon: `HelperLogger` (`macos/Packages/UpdateKit/Sources/UpdateKitHelper/HelperLogger.swift`):
   unified log plus the file `/Library/Logs/weto-helper.log` (rotated at 1 MB, one previous file

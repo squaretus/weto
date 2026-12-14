@@ -26,8 +26,8 @@ and anyone with an XPC connection could ask it to remove itself.
 - **Every update path verifies it,** in one order: `SHA256SUMS` and `SHA256SUMS.sig` of the same
   release (same trusted hosts) → signature → the line whose name is *exactly* the asset's name →
   download the asset → its sha256 equals the line. The asset name is **built from the tag's
-  version** (`Weto-<v>.pkg`, `weto-<v>-<arch>-linux.tar.zst`, `weto-cli-<v>-linux-<arch>.tar.gz`,
-  `weto-cli-<v>-macos-arm64.tar.gz`, `weto-<v>-<arch>-windows-setup.exe`), not taken from the
+  version** (`Weto-<v>.pkg` / `Weto-Intel-<v>.pkg`, `weto-<v>-<arch>-linux.tar.zst`, `weto-cli-<v>-linux-<arch>.tar.gz`,
+  `weto-cli-<v>-macos-<arm64|x86_64>.tar.gz`, `weto-<v>-<arch>-windows-setup.exe`), not taken from the
   response: otherwise an old, validly signed asset would pass for a new one. The archive of an
   unsigned release is not even downloaded. Any failure installs nothing, with the same text on
   every platform: «Обновление не прошло проверку подписи: <причина>» — `релиз не подписан`,

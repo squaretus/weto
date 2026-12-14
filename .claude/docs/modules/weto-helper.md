@@ -51,7 +51,7 @@ over plain HTTP. Callers: `UpdateKit/HelperUpdateInstaller.swift` (install + pro
 - launchd (system domain): `/Library/LaunchDaemons/com.weto.helper.plist`, `RunAtLoad` + `KeepAlive`.
 - Binary location: `/Library/PrivilegedHelperTools/com.weto.helper` (root:wheel, 0755).
 - External API: `https://api.github.com/repos/<owner>/<repo>/releases/latest` (30 s timeout);
-  assets `Weto-<version>.pkg`, `SHA256SUMS`, `SHA256SUMS.sig` of the same release.
+  assets `Weto-<version>.pkg` (arm64) or `Weto-Intel-<version>.pkg` (Intel build), `SHA256SUMS`, `SHA256SUMS.sig` of the same release.
 - URLs: the first address only `https://github.com/<owner>/<repo>/releases/download/…`
   (`ReleasePackageURL.isTrusted`); redirects only to `github.com`, `objects.githubusercontent.com`,
   `release-assets.githubusercontent.com`.

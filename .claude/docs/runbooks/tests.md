@@ -41,9 +41,11 @@ cd macos && swift test --package-path macos/Packages/UpdateKit
 | `UpdateKitTests` | `UpdateController` against fake fetcher / installer / store / clock, `UserDefaultsUpdateStore`, `UninstallAuthorizationTests` |
 | `UpdateKitHelperTests` | `HelperInstallState`, `HelperUpdateFlow` (refusals, ordering, recorded failures, signature before the reply, sum after the download), `ClientPinTests` (pin file, owner/mode/link checks, cdhash format), `TrustedPathTests`, `DownloadGuardTests`, `RotatingLogFileTests` (rotation, hard link), `HelperUninstallTests` (no right — nothing removed) |
 
-CI (`.github/workflows/pr-checks.yml`, workflow `CI`, runner `macos-26`, every PR — and only on
+CI (`.github/workflows/pr-checks.yml`, workflow `CI`, job `macos` on a matrix of two native runners — `macos-26` (arm64, check name **«Build & Test (macOS)»**, required by the `master` branch rule: keep the name) and `macos-26-intel` (x86_64, **«Build & Test (macOS Intel)»**), every PR — and only on
 PRs: a `pull_request` run already tests the merge of the branch into `master`, so a second run
-after the merge would re-check a tree that is already green) runs four steps: `swift build`, `swift test`, `swift test --package-path macos/Packages/UpdateKit`, then **Packaging contracts** — `bash macos/scripts/tests/build-artifact-contract.sh 9.9.9`, which does a real release build and therefore also runs `launch-agent-contract.sh` from inside `build.sh`. So both shell contracts below are gated on every PR, not only locally and on release. The step `chmod +x`s `build.sh`, `preinstall`, `postinstall` and both contract scripts before running them.
+after the merge would re-check a tree that is already green) runs the same steps on each architecture: `swift build`, `swift test`, `swift test --package-path macos/Packages/UpdateKit`, then **Packaging contracts** — `bash macos/scripts/tests/build-artifact-contract.sh 9.9.9`, which does a real release build and therefore also runs `launch-agent-contract.sh` from inside `build.sh`. So both shell contracts below are gated on every PR, not only locally and on release. The step `chmod +x`s `build.sh`, `preinstall`, `postinstall` and both contract scripts before running them. A last step, **CLI archive**, runs `make-cli.sh release 9.9.9`, which fails when the binary's `lipo -archs` differs from the host architecture.
+
+Intel locally on Apple Silicon (Rosetta): `cd macos && arch -x86_64 swift test --scratch-path /tmp/weto-x86` (a separate scratch path, so the arm64 `.build` is not rebuilt) and `arch -x86_64 /bin/bash scripts/tests/build-artifact-contract.sh 9.9.8`.
 
 Both packaging failures the project has shipped so far ("the app never appeared" and "the popup crashed on click") were about packaging, which is why this step exists despite costing a full release build per PR.
 
@@ -115,16 +117,17 @@ What it asserts:
 ### 4a. Terminal version: installer contract and CLI archives
 
 ```bash
-bash shared/cli/tests/install-contract.sh            # macOS arm64 or Linux; needs curl
-macos/scripts/make-cli.sh release 9.9.9              # archive must list only `weto`, arm64
+bash shared/cli/tests/install-contract.sh            # macOS (arm64, x86_64) or Linux; needs curl
+macos/scripts/make-cli.sh release 9.9.9              # archive must list only `weto`, host architecture
 ```
 
 `install-contract.sh` fakes a release as a directory served over `file://` (`WETO_BASE_URL`,
 `WETO_REQUIRE_ROOT=0`) with a stub `weto` that records its arguments, and asserts: only the file
 verified against `SHA256SUMS` is installed, `service install` is called, a re-run installs over,
-a corrupted archive installs nothing. CI runs it in the Linux jobs of `pr-checks.yml` and
-`release.yml` only — on macOS it is local. `make-cli.sh` is not run on PRs (only `swift build`
-of the `weto` product); the release job is the first to build the macOS CLI archive.
+a corrupted archive installs nothing, and (with `uname` faked) that macOS x86_64 picks the
+`-macos-x86_64` archive and never the arm64 one. CI runs it in the Linux jobs of `pr-checks.yml`
+and `release.yml` only — on macOS it is local. `make-cli.sh release 9.9.9` runs in the macOS PR
+jobs of both architectures (step «CLI archive»).
 
 Linux side: `linux/crates/weto-cli/tests/{commands,run,service,status,system,update}.rs` run with
 the workspace (657 tests in total); `system.rs` covers root paths under a temp root, `update.rs`

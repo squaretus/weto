@@ -111,7 +111,7 @@ Why the signature and the pinned client exist at all:
   pin — no connections (the release build has no path fallback). The helper also re-pins after its
   own successful install, as a safety net when `postinstall` did not run.
 - **Every new piece of configuration is a field of `UpdateFeedConfiguration`**, not a constant
-  here: `assetNameTemplate` (`Weto-{version}.pkg`), `releaseSigningPublicKey`, `clientPinPath`,
+  here: `assetNameTemplate` (`Weto-{version}.pkg` on arm64, `Weto-Intel-{version}.pkg` on Intel — `WetoUpdate.assetNameTemplate(for:)`, chosen by the build's architecture; the package knows neither), `releaseSigningPublicKey`, `clientPinPath`,
   `uninstallRightName`, `logFilePath`; weto's values sit in `WetoUpdate.swift`, and a test pins the
   key to `shared/release/signing-public-key.txt`. `packagePath` is `<workingDirectory>/update.pkg`.
 - **`UpdateInfo.checksumsURL` / `signatureURL` are `""` for a missing asset** — an unsigned
