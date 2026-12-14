@@ -10,8 +10,19 @@ on:
 
 jobs:
   macos:
-    name: Build & Test (macOS)
-    runs-on: macos-26
+    name: Build & Test (macOS ${{ matrix.arch }})
+    # Обе архитектуры проверяются здесь, а не только в релизе: Intel-пакет и Intel-архив
+    # терминальной версии собираются на своём раннере, и поломка всплыла бы
+    # в момент выпуска.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+          - runner: macos-26-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
     # Исходники macOS живут в macos/; относительные пути внутри скриптов
     # разрешаются от него же, поэтому сами скрипты правок не потребовали.
     defaults:
@@ -50,6 +61,12 @@ jobs:
           bash scripts/tests/build-artifact-contract.sh 9.9.9
           bash scripts/tests/install-idempotency-contract.sh
           bash scripts/tests/uninstall-parity-contract.sh
+
+      # Архив терминальной версии: скрипт сверяет архитектуру бинарника с именем ассета.
+      - name: CLI archive
+        run: |
+          chmod +x scripts/make-cli.sh
+          scripts/make-cli.sh release 9.9.9
 
   linux:
     name: Build & Test (Linux ${{ matrix.arch }})

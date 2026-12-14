@@ -30,9 +30,19 @@ jobs:
           echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
 
   macos:
-    name: Build PKG
+    name: Build PKG (${{ matrix.arch }})
     needs: version
-    runs-on: macos-26
+    # Каждая архитектура собирается нативно на своём раннере: имя пакета и архива
+    # терминальной версии выбирают скрипты сборки по `uname -m`.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-26
+            arch: arm64
+          - runner: macos-26-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
     defaults:
       run:
         working-directory: macos
@@ -60,7 +70,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: macos
+          name: macos-${{ matrix.arch }}
           path: |
             macos/.build/release_build/*.pkg
             macos/.build/release_build/cli/*.tar.gz
