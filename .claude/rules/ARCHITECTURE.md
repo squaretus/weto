@@ -16,9 +16,13 @@ macOS и Linux кода не делят — только данные: токе�
   `HatScripts/circle-flags` под MIT).
 - Распространение: PKG-установщик, автообновление через GitHub Releases `squaretus/weto`;
   релиз подписан собственным ключом Ed25519 (без Apple Team ID — ad-hoc подпись приложения).
+  Пакет на каждую архитектуру свой, собирается нативно: arm64 — `Weto-<v>.pkg`, Intel —
+  `Weto-Intel-<v>.pkg` (`WetoUpdate.assetNameTemplate(for:)`). Имя arm64 не менять и Intel-имя
+  не ставить раньше него по сортировке: версии до 1.22 берут из релиза первый `.pkg`.
 - Терминальная версия — команда `weto` (`executableTarget WetoCLI`, продукт SPM `weto`) поверх
   того же `GuardVM`/`SettingsStore`; сервис — задание launchd `com.weto.cli` (от root —
-  LaunchDaemon), не `com.weto.app`. Обновляется сама из того же GitHub Releases.
+  LaunchDaemon), не `com.weto.app`. Обновляется сама из того же GitHub Releases; архив —
+  `weto-cli-<v>-macos-<arm64|x86_64>.tar.gz`, свой на архитектуру.
 
 ## Стек Linux
 - Rust 2021 (floor 1.82), Cargo workspace в `linux/`, GTK4 без libadwaita.
