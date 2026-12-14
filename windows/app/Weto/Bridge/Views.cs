@@ -59,13 +59,51 @@ public sealed record SettingsView(
     bool TokenSet,
     string TokenMask,
     bool Autostart,
+    IpServicesView IpServices,
     Hints Hints);
 
 /// <summary>Пояснения к полям — тексты ядра, общие с Linux.</summary>
-public sealed record Hints(string Target, string Geo, string Token, string Timeout);
+public sealed record Hints(
+    string Target,
+    string Geo,
+    string Token,
+    string Timeout,
+    string Consent,
+    string IpServiceUrl,
+    string JsonField,
+    string SecretLock,
+    string LastActive);
 
-/// <summary>Такт интерфейса: тема и число процессов у каждой цели — без сборки вида настроек.</summary>
-public sealed record TickView(string Theme, IReadOnlyList<RunningCount> Running);
+/// <summary>Карточка «Сервисы адреса» (weto-ffi/src/ip_services.rs): строки и строка «Согласие».</summary>
+public sealed record IpServicesView(IReadOnlyList<IpServiceRow> Rows, string Consent);
+
+public sealed record IpServiceRow(
+    string Id,
+    string Name,
+    string Caption,
+    LastAnswer? Last,
+    bool Enabled,
+    bool Locked,
+    bool Removable);
+
+/// <summary>Последний ответ сервиса: адрес или «нет ответа» (<c>Silent</c> — янтарным) и время.</summary>
+public sealed record LastAnswer(string Text, bool Silent, ulong? Milliseconds);
+
+/// <summary>Результат команды <c>testIpService</c>: сырой ответ, найденный адрес и вывод.</summary>
+public sealed record IpServiceTest(
+    ushort? Status,
+    ulong Milliseconds,
+    string? Body,
+    string? Failure,
+    string? Address,
+    string Text,
+    bool Saveable,
+    Tone Tone);
+
+/// <summary>Такт интерфейса: тема, число процессов у каждой цели и адреса сервисов — без сборки вида настроек.</summary>
+public sealed record TickView(string Theme, IReadOnlyList<RunningCount> Running, IReadOnlyList<ServiceLast> IpServices);
+
+public sealed record ServiceLast(string Id, LastAnswer? Last);
 
 public sealed record RunningCount(string Entry, int Running);
 
@@ -140,6 +178,9 @@ public sealed record Notification(string Title, string Body);
 [JsonSerializable(typeof(CommandResult))]
 [JsonSerializable(typeof(Notification))]
 [JsonSerializable(typeof(Dictionary<string, object?>))]
+[JsonSerializable(typeof(IpServiceTest))]
+// Заголовки команд сервисов адреса — список словарей в поле команды.
+[JsonSerializable(typeof(List<Dictionary<string, object?>>))]
 // Значения полей команд приходят как object: их типы обязаны быть известны
 // генератору заранее, иначе сериализация упадёт на первой же команде.
 [JsonSerializable(typeof(string))]

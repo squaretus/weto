@@ -5,11 +5,13 @@
 //! Идут на раннерах Windows в CI; на других системах файла нет.
 #![cfg(windows)]
 
+use std::collections::BTreeMap;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use weto_core::path_text::same_path;
 use weto_core::process::{ProcessSnapshot, TargetKind};
+use weto_sys::header_secrets::HeaderSecretStore;
 use weto_sys::network_snapshot::{InterfaceListing, KernelRouteProbe};
 use weto_sys::process_registry::ProcessRegistryReading;
 use weto_sys::process_signaler::{ProcessSignal, ProcessSignaling, PROCESS_GONE};
@@ -22,7 +24,7 @@ use weto_sys_windows::process_signaler::WindowsProcessSignaler;
 use weto_sys_windows::process_table::{
     RawThread, THREAD_STATE_WAITING, WAIT_REASON_SUSPENDED, WAIT_REASON_WR_SUSPENDED,
 };
-use weto_sys_windows::secret_store::CredentialStore;
+use weto_sys_windows::secret_store::{CredentialStore, IPINFO_TARGET, IP_SERVICE_SECRETS_TARGET};
 use weto_sys_windows::target_resolver::{without_verbatim_prefix, WindowsTargetResolver};
 
 /// Долгий консольный процесс: `ping` на петлю — есть на любой Windows.
@@ -405,6 +407,39 @@ fn a_token_round_trips_through_the_credential_manager() {
     store.delete().unwrap();
     assert_eq!(store.load().unwrap(), None);
     store.delete().expect("удалить отсутствующее — не ошибка");
+}
+
+/// Секретные заголовки сервисов адреса — одна запись Credential Manager со своим
+/// именем: токен ipinfo лежит рядом и затронут быть не должен.
+#[test]
+fn header_secrets_live_in_their_own_credential_next_to_the_token() {
+    let pid = std::process::id();
+    let token = CredentialStore::new(&format!("com.weto.test.token.{pid}"));
+    let headers = HeaderSecretStore::new(Box::new(CredentialStore::new(&format!(
+        "com.weto.test.headers.{pid}"
+    ))));
+    assert_ne!(IP_SERVICE_SECRETS_TARGET, IPINFO_TARGET);
+    token.save("токен").unwrap();
+
+    headers
+        .put(
+            "abc",
+            BTreeMap::from([("X-Api-Key".to_string(), "секрет-123".to_string())]),
+        )
+        .unwrap();
+    assert_eq!(
+        headers
+            .values_of("abc")
+            .get("X-Api-Key")
+            .map(String::as_str),
+        Some("секрет-123")
+    );
+    headers.forget("abc").unwrap();
+    assert!(headers.values_of("abc").is_empty());
+    headers.delete_all().expect("стереть пустое — не ошибка");
+
+    assert_eq!(token.load().unwrap().as_deref(), Some("токен"));
+    token.delete().unwrap();
 }
 
 #[test]

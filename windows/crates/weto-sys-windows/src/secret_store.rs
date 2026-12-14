@@ -17,6 +17,10 @@ use crate::wide;
 /// Имя записи — то же, что сервис Keychain на macOS.
 pub const IPINFO_TARGET: &str = "com.weto.ipinfo";
 
+/// Значения секретных заголовков сервисов адреса — одна запись на установку:
+/// JSON `{"<id сервиса>": {"<имя заголовка>": "<значение>"}}` (`HeaderSecretStore`).
+pub const IP_SERVICE_SECRETS_TARGET: &str = "com.weto.ip-service-secrets";
+
 pub struct CredentialStore {
     target: Vec<u16>,
 }

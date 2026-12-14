@@ -63,6 +63,19 @@ fn the_bridge_starts_shows_screens_takes_commands_and_stops() {
         let settings = answer(weto_view(weto, settings_kind.as_ptr()));
         assert_eq!(settings["blocked"], serde_json::json!(["RU"]));
 
+        // Сервисы адреса: встроенный в списке, последний активный не выключается.
+        let services = &settings["ipServices"]["rows"];
+        assert_eq!(services[0]["id"], "geojs", "{settings}");
+        assert_eq!(services[0]["locked"], true);
+        let off = CString::new(r#"{"command":"setIpServiceEnabled","id":"geojs","enabled":false}"#)
+            .unwrap();
+        let refused = answer(weto_command(weto, off.as_ptr()));
+        assert_eq!(refused["ok"], false);
+        assert_eq!(
+            refused["error"],
+            "Последний активный сервис выключить нельзя"
+        );
+
         let journal_kind = CString::new("journal").unwrap();
         let journal = answer(weto_view(weto, journal_kind.as_ptr()));
         assert_eq!(journal["rows"], serde_json::json!([]), "{journal}");

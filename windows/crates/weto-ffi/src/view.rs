@@ -12,10 +12,13 @@ use serde::Serialize;
 
 use weto_config::journal::{episodes, visible_limit_caption, KillEvent, VISIBLE_LIMIT};
 use weto_config::settings::{Settings, Target, Theme};
+use weto_core::ip_service::{self, AddressCheck};
 use weto_core::pause_ceiling::{countdown_until, PauseCeiling};
 use weto_core::presentation::{self, GuardStatusColor};
 use weto_core::process::RunningTarget;
 use weto_guard::controller::GuardSnapshot;
+
+use crate::ip_services::{ip_services_last, ip_services_view, IpServicesView, ServiceLast};
 
 /// Тон щита и всего, что окрашено им. Имена — те же, что у классов CSS
 /// на Linux (`theme::shield_class`), и те же ресурсы токенов в XAML.
@@ -124,9 +127,17 @@ pub fn status_view(
             next: text.next,
         }
     });
-    let readout = match &snapshot.report {
-        Some(report) => presentation::status_lines(report, &local_time(report.checked_at)),
-        None => presentation::status_lines_without_report(),
+    // Раз в пять секунд охрана спрашивает сервисы адреса, и показания строятся по их
+    // проверке: адрес и кто его назвал — оттуда, страна — из последней полной пробы.
+    // Пока проверки не было, остаётся чтение по пробе.
+    let readout = match (&snapshot.address_check, &snapshot.report) {
+        (Some(check), report) => presentation::address_status_lines(
+            report.as_ref(),
+            check,
+            &local_time(check.checked_at),
+        ),
+        (None, Some(report)) => presentation::status_lines(report, &local_time(report.checked_at)),
+        (None, None) => presentation::status_lines_without_report(),
     };
     let targets = has_targets.then(|| {
         let notice = presentation::idle_targets(phase);
@@ -234,6 +245,8 @@ pub struct SettingsView {
     /// Сам токен окно получает только в фокусе, видом «token».
     pub token_mask: String,
     pub autostart: bool,
+    /// Карточка «Сервисы адреса».
+    pub ip_services: IpServicesView,
     pub hints: Hints,
 }
 
@@ -245,6 +258,15 @@ pub struct Hints {
     pub geo: String,
     pub token: String,
     pub timeout: String,
+    /// У строки «Согласие».
+    pub consent: String,
+    /// У поля адреса нового сервиса — видна, пока поле пустое.
+    pub ip_service_url: String,
+    pub json_field: String,
+    /// Имя замка секретного заголовка.
+    pub secret_lock: String,
+    /// Подсказка заблокированного тумблера последнего активного сервиса.
+    pub last_active: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -274,6 +296,8 @@ pub struct Choice {
 pub struct TickView {
     pub theme: String,
     pub running: Vec<RunningCount>,
+    /// Последний адрес каждого сервиса — по проверке, идущей раз в пять секунд.
+    pub ip_services: Vec<ServiceLast>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -283,8 +307,13 @@ pub struct RunningCount {
     pub running: usize,
 }
 
-pub fn tick_view(settings: &Settings, running: &[RunningTarget]) -> TickView {
+pub fn tick_view(
+    settings: &Settings,
+    running: &[RunningTarget],
+    address_check: Option<&AddressCheck>,
+) -> TickView {
     TickView {
+        ip_services: ip_services_last(settings, address_check),
         theme: theme_name(settings.theme),
         running: settings
             .targets
@@ -321,6 +350,7 @@ pub fn settings_view(
     running: &[RunningTarget],
     token: &str,
     autostart: bool,
+    address_check: Option<&AddressCheck>,
     locate: &dyn Fn(&str) -> Option<String>,
 ) -> SettingsView {
     let row = |target: &Target| TargetRow {
@@ -351,11 +381,17 @@ pub fn settings_view(
         token_set: !token.is_empty(),
         token_mask: presentation::token_field_text(token, false),
         autostart,
+        ip_services: ip_services_view(settings, address_check),
         hints: Hints {
             target: presentation::TARGET_ENTRY_HINT.to_string(),
             geo: presentation::GEO_ENTRY_HINT.to_string(),
             token: presentation::TOKEN_HINT.to_string(),
             timeout: presentation::TIMEOUT_HINT.to_string(),
+            consent: ip_service::CONSENT_HINT.to_string(),
+            ip_service_url: ip_service::URL_HINT.to_string(),
+            json_field: ip_service::JSON_FIELD_HINT.to_string(),
+            secret_lock: ip_service::SECRET_LOCK_HINT.to_string(),
+            last_active: ip_service::LAST_ACTIVE_TEXT.to_string(),
         },
     }
 }
@@ -410,6 +446,7 @@ pub fn journal_view(
 mod tests {
     use super::*;
     use std::time::{Duration, UNIX_EPOCH};
+    use weto_core::ip_service::{self as texts, AddressCheck, AddressFailure, ServiceAnswer};
     use weto_core::pause_plan::PausedProcess;
     use weto_core::process::{RunningTarget, TargetKind};
 
@@ -516,7 +553,7 @@ mod tests {
             },
         ];
 
-        let view = settings_view(&settings, &running, "abcd1234efgh", false, &locate);
+        let view = settings_view(&settings, &running, "abcd1234efgh", false, None, &locate);
 
         assert_eq!(view.targets[0].description, r"скрипт: C:\npm\cli.js");
         // Число в строке цели — все её процессы во всех сеансах, как на Linux.
@@ -533,7 +570,7 @@ mod tests {
         assert!(view.token_set && !view.autostart);
 
         // Такт берёт тему и числа из дешёвого вида — те же, что в виде настроек.
-        let tick = tick_view(&settings, &running);
+        let tick = tick_view(&settings, &running, None);
         assert_eq!(tick.theme, view.theme);
         assert_eq!(
             tick.running,
@@ -545,6 +582,115 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         );
+    }
+
+    fn checked(answers: &[(&str, Option<&str>)]) -> AddressCheck {
+        AddressCheck {
+            answers: answers
+                .iter()
+                .map(|(name, address)| ServiceAnswer {
+                    name: name.to_string(),
+                    result: address.map(str::to_string).ok_or(AddressFailure::Http(500)),
+                })
+                .collect(),
+            traces: vec![],
+            checked_at: at(1_000),
+        }
+    }
+
+    fn pairs(view: &StatusView) -> Vec<(&str, &str)> {
+        view.readout
+            .iter()
+            .map(|line| (line.key.as_str(), line.value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn the_readout_names_who_said_the_address_and_when_it_was_checked() {
+        let mut snapshot = snapshot();
+        snapshot.address_check = Some(checked(&[
+            ("geojs", Some("203.0.113.28")),
+            ("myip", Some("203.0.113.28")),
+            ("ifconfig", None),
+        ]));
+
+        let view = status_view(&snapshot, true, false, at(2_000), &clock);
+
+        assert_eq!(
+            pairs(&view),
+            [
+                ("IP", "203.0.113.28"),
+                ("Адрес", "geojs, myip; ifconfig не ответил"),
+                ("ipinfo", "—"),
+                ("подтверждение", "—"),
+                ("Проверено", "12:00:00"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_disagreement_gives_a_line_per_address_and_the_followers_have_no_key() {
+        let mut snapshot = snapshot();
+        snapshot.address_check = Some(checked(&[
+            ("geojs", Some("203.0.113.28")),
+            ("myip", Some("203.0.113.28")),
+            ("ifconfig", Some("198.51.100.7")),
+        ]));
+
+        let view = status_view(&snapshot, true, false, at(2_000), &clock);
+
+        assert_eq!(
+            pairs(&view)[..2],
+            [
+                ("IP", "203.0.113.28 — geojs, myip"),
+                ("", "198.51.100.7 — ifconfig"),
+            ]
+        );
+    }
+
+    /// Адреса в строках карточки живут своей жизнью — раз в пять секунд, — и окно
+    /// обновляет их с тактом, не собирая вид настроек и не сбивая набранный текст.
+    #[test]
+    fn the_tick_carries_the_last_answer_of_every_service() {
+        let settings = Settings::default();
+        let check = checked(&[("geojs", Some("203.0.113.28"))]);
+
+        let tick = tick_view(&settings, &[], Some(&check));
+
+        assert_eq!(tick.ip_services.len(), 1);
+        assert_eq!(tick.ip_services[0].id, "geojs");
+        assert_eq!(
+            tick.ip_services[0].last.as_ref().map(|l| l.text.as_str()),
+            Some("203.0.113.28")
+        );
+        let json = serde_json::to_value(&tick).unwrap();
+        assert!(json["ipServices"][0].get("last").is_some());
+        assert_eq!(tick_view(&settings, &[], None).ip_services[0].last, None);
+    }
+
+    #[test]
+    fn the_settings_window_lists_the_address_services_with_the_shared_hints() {
+        let settings = Settings::default();
+
+        let view = settings_view(&settings, &[], "", false, None, &|_| None);
+
+        assert_eq!(view.ip_services.rows.len(), 1);
+        assert_eq!(view.hints.consent, texts::CONSENT_HINT);
+        assert_eq!(view.hints.ip_service_url, texts::URL_HINT);
+        assert_eq!(view.hints.json_field, texts::JSON_FIELD_HINT);
+        assert_eq!(view.hints.secret_lock, texts::SECRET_LOCK_HINT);
+        assert_eq!(view.hints.last_active, texts::LAST_ACTIVE_TEXT);
+        let json = serde_json::to_value(&view).unwrap();
+        assert!(json.get("ipServices").is_some());
+        for key in [
+            "consent",
+            "ipServiceUrl",
+            "jsonField",
+            "secretLock",
+            "lastActive",
+        ] {
+            assert!(json["hints"].get(key).is_some(), "нет подсказки {key}");
+        }
     }
 
     #[test]

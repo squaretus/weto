@@ -122,6 +122,12 @@ public sealed unsafe class WetoBridge : IDisposable
               ?? new CommandResult(false, null, "Ответ моста не разобран");
     }
 
+    /// <summary>Результат <c>testIpService</c> из ответа команды; <c>null</c> — отказ (смотрите <c>Error</c>).</summary>
+    public static IpServiceTest? TestOf(CommandResult result) =>
+        result is { Ok: true, Value: { } value }
+            ? JsonSerializer.Deserialize(value.GetRawText(), BridgeJson.Default.IpServiceTest)
+            : null;
+
     private T? View<T>(string kind, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> type)
     {
         var text = Native.Take(Native.weto_view(_weto, kind));
