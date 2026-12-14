@@ -49,7 +49,8 @@ use weto_core::diagnostics::{GeoReadingPatch, KillContext, KillDiagnostics, Verd
 use weto_core::geo::{GeoOutcome, GeoProbeReport, GeoReading};
 use weto_core::guard_machine::{GuardAction, GuardEffect, GuardInput, GuardMachine, GuardPhase};
 use weto_core::ip_service::{
-    AddressCheck, AddressFailure, AddressOutcome, IpService, ServiceAnswer, SERVICES_SILENT_TEXT,
+    ipinfo_disagreement, AddressCheck, AddressFailure, AddressOutcome, IpService, ServiceAnswer,
+    SERVICES_SILENT_TEXT,
 };
 use weto_core::network::{tunnel_status, NetworkSnapshot, OutgoingRoute};
 use weto_core::network::{VpnAppStatus, VpnTunnelStatus};
@@ -2621,6 +2622,30 @@ impl GuardController {
         }
 
         let outcome = self.admissible_outcome(&report, insufficient);
+
+        // Сервисы согласились на A, а ipinfo назвал B ≠ A: провайдер выпустил их
+        // разными выходами, и какой адрес наш, неизвестно. Это расхождение — пауза,
+        // а чтение B не запоминается: вердикт про адрес A страны не получил.
+        let ipinfo_address = match &outcome {
+            GeoOutcome::Resolved(reading) => Some(reading.ip.as_str()),
+            _ => None,
+        };
+        if let Some(groups) = ipinfo_disagreement(address, ipinfo_address) {
+            self.apply_ipinfo_disagreement(
+                groups,
+                &report,
+                address,
+                Attempt {
+                    trigger,
+                    fingerprint: &fingerprint,
+                    milliseconds,
+                },
+                &settings,
+                network,
+            );
+            return;
+        }
+
         let result = if matches!(outcome, GeoOutcome::Resolved(_)) {
             CheckOutcome::Answered
         } else {
@@ -2696,6 +2721,44 @@ impl GuardController {
         );
         self.feed_verdict(&settings, outcome, vpn, tunnel, &fingerprint);
         self.enforce(&settings, &scan);
+    }
+
+    /// Ответ полной пробы разошёлся с согласием сервисов адреса — своим проходом,
+    /// как и расхождение самих сервисов: пауза `ipServicesDisagree` с `ipinfo`
+    /// отдельной группой.
+    ///
+    /// Установленное чтение и «последнее чтение» не трогаются — адрес ipinfo в них
+    /// не попадает. Отчёт пробы остаётся для экрана и журнала: трасса ipinfo объясняет
+    /// расхождение. Отметка «ответ про путь получен» ставится, чтобы повтор шёл
+    /// по расписанию раз в пять секунд, а не каждый такт.
+    fn apply_ipinfo_disagreement(
+        self: &Arc<Self>,
+        groups: Vec<weto_core::ip_service::AddressGroup>,
+        report: &GeoProbeReport,
+        address: &AddressCheck,
+        attempt: Attempt<'_>,
+        settings: &Settings,
+        network: NetworkSnapshot,
+    ) {
+        let fingerprint = attempt.fingerprint.to_string();
+        self.note_check(
+            attempt,
+            CheckOutcome::Failed,
+            &GeoOutcome::Unavailable(weto_core::ip_service::disagreement_text(&groups)),
+            report,
+            address,
+        );
+        {
+            let mut inner = self.inner.lock().expect("состояние охраны");
+            inner.decided_by_address = true;
+            inner.verdict = Some((settings.revision, fingerprint.clone()));
+            inner.last_report = Some(report.clone());
+            inner.last_network = network;
+            inner.snapshot.report = Some(report.clone());
+        }
+        self.apply_pass(settings, |this, vpn, tunnel| {
+            this.feed_disagreement(settings, groups, vpn, tunnel, &fingerprint);
+        });
     }
 
     /// Правила целей этого прохода — из кэша, разрешаемого заново раз в окно.

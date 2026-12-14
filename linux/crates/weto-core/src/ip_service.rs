@@ -481,6 +481,32 @@ pub fn groups_text(groups: &[AddressGroup]) -> String {
         .join("; ")
 }
 
+/// Имя ipinfo среди групп расхождения: он не сервис адреса, но называет адрес так же.
+pub const IPINFO_GROUP_NAME: &str = "ipinfo";
+
+/// Сервисы согласились на A, а полная проба — ipinfo — назвала B ≠ A: какой адрес
+/// наш, неизвестно. Группы расхождения — сервисы с A, затем `ipinfo` с B. `None` —
+/// расхождения нет: адреса совпали, ipinfo не назвал адрес или сами сервисы
+/// не согласились (тогда расходятся они, а не ipinfo).
+pub fn ipinfo_disagreement(
+    check: &AddressCheck,
+    ipinfo_address: Option<&str>,
+) -> Option<Vec<AddressGroup>> {
+    let (AddressOutcome::Agreed(agreed), Some(ipinfo_address)) = (check.outcome(), ipinfo_address)
+    else {
+        return None;
+    };
+    if ipinfo_address == agreed {
+        return None;
+    }
+    let mut groups = group_by_address(&check.answers);
+    groups.push(AddressGroup {
+        address: ipinfo_address.to_string(),
+        services: vec![IPINFO_GROUP_NAME.to_string()],
+    });
+    Some(groups)
+}
+
 /// Текст причины паузы и подробности журнала.
 pub fn disagreement_text(groups: &[AddressGroup]) -> String {
     format!("Сервисы адреса разошлись: {}", groups_text(groups))
@@ -822,6 +848,45 @@ mod tests {
         );
         let agreed = check_of(vec![said("geojs", A)]);
         assert_eq!(agreed.summary(), "сервисы адреса назвали 203.0.113.28");
+    }
+
+    /// Сервисы согласились на A, ipinfo назвал B: группы — сервисы с A, затем
+    /// `ipinfo` с B. Совпали или ipinfo молчит — расхождения нет.
+    #[test]
+    fn ipinfo_naming_another_address_than_the_agreed_one_is_a_group_of_its_own() {
+        let agreed = check_of(vec![said("geojs", A), said("myip", A), silent("whoami")]);
+
+        let groups = ipinfo_disagreement(&agreed, Some(B)).expect("расхождение");
+
+        assert_eq!(
+            groups,
+            vec![
+                AddressGroup {
+                    address: A.to_string(),
+                    services: vec!["geojs".to_string(), "myip".to_string()]
+                },
+                AddressGroup {
+                    address: B.to_string(),
+                    services: vec!["ipinfo".to_string()]
+                },
+            ]
+        );
+        assert_eq!(
+            disagreement_text(&groups),
+            "Сервисы адреса разошлись: geojs, myip — 203.0.113.28; ipinfo — 198.51.100.7"
+        );
+        assert_eq!(ipinfo_disagreement(&agreed, Some(A)), None);
+        assert_eq!(ipinfo_disagreement(&agreed, None), None);
+    }
+
+    /// Расходятся сами сервисы или согласия нет — это не про ipinfo.
+    #[test]
+    fn without_an_agreement_there_is_nothing_to_compare_ipinfo_with() {
+        let disagreed = check_of(vec![said("geojs", A), said("myip", B)]);
+        let insufficient = check_of(vec![said("geojs", A), silent("myip")]);
+
+        assert_eq!(ipinfo_disagreement(&disagreed, Some(B)), None);
+        assert_eq!(ipinfo_disagreement(&insufficient, Some(B)), None);
     }
 
     #[test]

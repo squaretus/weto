@@ -176,6 +176,9 @@ pub struct Context {
     pub interfaces: Box<dyn InterfaceListing>,
     pub releases: Box<dyn ReleaseFetching>,
     pub binary: Box<dyn BinaryFiles>,
+    /// Ключ, которым проверяется подпись релиза: у настоящей системы — ключ
+    /// релизов, у стенда — тестовый.
+    pub release_key: Vec<u8>,
     /// Своя версия — та, что вшита сборкой (`WETO_VERSION`).
     pub version: String,
     /// Кто вызвал `sudo` (`SUDO_USER`, не root): голое имя цели, не найденное
@@ -213,6 +216,7 @@ impl Context {
             interfaces: Box::new(KernelInterfaces),
             releases: Box::new(HttpReleases::new()),
             binary: Box::new(DiskBinary),
+            release_key: weto_update::signature::release_public_key(),
             version: crate::version().to_string(),
             sudo_user: std::env::var("SUDO_USER")
                 .ok()

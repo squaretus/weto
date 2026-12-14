@@ -296,6 +296,20 @@ pub fn address_status_lines(
     let silent_text = (!silent.is_empty())
         .then(|| format!("{} {}", silent.join(", "), not_answered(silent.len())));
 
+    // Сервисы согласились на один адрес, а ipinfo назвал другой: расхождение,
+    // и ipinfo в нём — отдельная группа. Страна ipinfo про не тот адрес молчит.
+    let ipinfo_address = report
+        .filter(|report| matches!(report.ipinfo, crate::geo::SourceOutcome::Answered(_)))
+        .and_then(|report| report.ip.as_deref());
+    if let Some(groups) = crate::ip_service::ipinfo_disagreement(check, ipinfo_address) {
+        lines.extend(address_group_rows(&groups));
+        lines.push(StatusLine {
+            key: "Проверено".to_string(),
+            value: checked_at.to_string(),
+        });
+        return lines;
+    }
+
     match check.outcome() {
         AddressOutcome::Agreed(address) => {
             lines.push(StatusLine {
@@ -319,13 +333,7 @@ pub fn address_status_lines(
             lines.extend(report_rows(report));
         }
         AddressOutcome::Disagreed(groups) => {
-            for (index, group) in groups.iter().enumerate() {
-                let value = format!("{} — {}", group.address, group.services.join(", "));
-                lines.push(StatusLine {
-                    key: if index == 0 { "IP" } else { "" }.to_string(),
-                    value,
-                });
-            }
+            lines.extend(address_group_rows(&groups));
             lines.push(StatusLine {
                 key: "ipinfo".to_string(),
                 value: report
@@ -357,6 +365,18 @@ pub fn address_status_lines(
         value: checked_at.to_string(),
     });
     lines
+}
+
+/// Строка на адрес: первая с ключом `IP`, следующие без ключа.
+fn address_group_rows(groups: &[crate::ip_service::AddressGroup]) -> Vec<StatusLine> {
+    groups
+        .iter()
+        .enumerate()
+        .map(|(index, group)| StatusLine {
+            key: if index == 0 { "IP" } else { "" }.to_string(),
+            value: format!("{} — {}", group.address, group.services.join(", ")),
+        })
+        .collect()
 }
 
 /// Строки ipinfo и подтверждения по последней полной пробе; про сеть — только
@@ -1206,6 +1226,26 @@ mod tests {
                 ("IP", "203.0.113.28 — geojs, myip"),
                 ("", "198.51.100.7 — ifconfig"),
                 ("ipinfo", "—"),
+                ("Проверено", "14:02:11"),
+            ]
+        );
+    }
+
+    /// Сервисы согласились на A, а ipinfo назвал B: пауза `ipServicesDisagree`
+    /// показывает оба адреса теми же строками, что и расхождение самих сервисов, —
+    /// ipinfo отдельной группой. Страна ipinfo про чужой адрес в строки не идёт.
+    #[test]
+    fn an_ipinfo_address_that_differs_from_the_agreed_one_is_listed_as_its_own_group() {
+        let check = check_of(&[
+            ("geojs", Some("203.0.113.28")),
+            ("myip", Some("203.0.113.28")),
+        ]);
+        let lines = address_status_lines(Some(&full_report("198.51.100.7")), &check, "14:02:11");
+        assert_eq!(
+            pairs(&lines),
+            [
+                ("IP", "203.0.113.28 — geojs, myip"),
+                ("", "198.51.100.7 — ipinfo"),
                 ("Проверено", "14:02:11"),
             ]
         );

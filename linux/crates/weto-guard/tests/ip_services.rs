@@ -307,6 +307,174 @@ fn four_selected_with_one_dissenter_and_one_silent_still_disagree() {
     );
 }
 
+// --- сервисы согласились, а ipinfo назвал другой адрес -------------------------
+
+const SERVICES_SAY: &str = "198.51.100.231";
+const IPINFO_SAYS: &str = "198.51.100.99";
+
+/// Новый адрес по сервисам, и полная проба называет другой: провайдер выпустил
+/// ipinfo другим выходом, и какой адрес наш, неизвестно. Цели стоят, страна ipinfo
+/// в решение не идёт, а расхождение с ipinfo отдельной группой — в журнале проверок.
+/// Причина самой паузы остаётся первой — «Адрес сменился»: редьюсер заменяет
+/// только `ExitNotVerified`.
+#[test]
+fn an_ipinfo_address_that_differs_from_the_services_keeps_the_targets_paused() {
+    let h = guarded();
+
+    h.geo.moves_to_address(SERVICES_SAY);
+    h.geo.ipinfo_names(IPINFO_SAYS);
+    let phase = h.probe_now();
+
+    assert!(
+        matches!(
+            phase,
+            GuardPhase::Paused {
+                reason: UnprovenReason::AddressChanged { .. },
+                ..
+            }
+        ),
+        "{phase:?}"
+    );
+    assert_eq!(h.world.signalled(ProcessSignal::Stop), vec![42]);
+    assert!(h.world.signalled(ProcessSignal::Kill).is_empty());
+    assert!(
+        h.world.signalled(ProcessSignal::Resume).is_empty(),
+        "страна ipinfo про не тот адрес целей не возвращает"
+    );
+}
+
+/// Холодный старт: запомненного чтения нет, пауза ждала ответа — и расхождение
+/// становится её настоящей причиной `ipServicesDisagree` с ipinfo отдельной группой.
+#[test]
+fn a_cold_start_with_diverging_ipinfo_pauses_with_the_disagreement_as_the_reason() {
+    let h = harness();
+    h.geo.ipinfo_names(IPINFO_SAYS);
+
+    let phase = h.tick();
+
+    let GuardPhase::Paused { reason, .. } = &phase else {
+        panic!("{phase:?}");
+    };
+    assert_eq!(
+        reason,
+        &UnprovenReason::IpServicesDisagree {
+            groups: vec![
+                AddressGroup {
+                    address: SAME.to_string(),
+                    services: vec!["geojs".to_string()],
+                },
+                AddressGroup {
+                    address: IPINFO_SAYS.to_string(),
+                    services: vec!["ipinfo".to_string()],
+                },
+            ]
+        }
+    );
+    assert_eq!(
+        reason.display_text(),
+        "Сервисы адреса разошлись: geojs — 203.0.113.7; ipinfo — 198.51.100.99"
+    );
+    assert_eq!(h.world.signalled(ProcessSignal::Stop), vec![42]);
+    assert!(h.world.signalled(ProcessSignal::Kill).is_empty());
+}
+
+/// Чтение B не запоминается: вернулись к прежнему адресу — цели продолжают
+/// по запомненному чтению, ipinfo не зовётся.
+#[test]
+fn the_ipinfo_address_is_not_remembered_as_the_established_reading() {
+    let h = guarded();
+    h.geo.moves_to_address(SERVICES_SAY);
+    h.geo.ipinfo_names(IPINFO_SAYS);
+    h.probe_now();
+    assert_eq!(h.geo.call_count(), 2);
+
+    h.geo.moves_to_address(SAME);
+    h.geo.ipinfo_agrees();
+    let phase = h.probe_now();
+
+    assert!(is_protected(&phase), "{phase:?}");
+    assert_eq!(h.world.signalled(ProcessSignal::Resume), vec![42]);
+    assert_eq!(h.geo.call_count(), 2, "запомненное чтение осталось прежним");
+}
+
+/// Дальше обычный цикл: проверка адреса и полная проба повторяются, пока ipinfo
+/// расходится, а когда сошлись — решение обычное и цели продолжают.
+#[test]
+fn the_check_repeats_until_ipinfo_and_the_services_agree() {
+    let h = guarded();
+    h.geo.moves_to_address(SERVICES_SAY);
+    h.geo.ipinfo_names(IPINFO_SAYS);
+    h.probe_now();
+
+    let again = h.probe_now();
+    assert_eq!(again.action(), GuardAction::Pause, "{again:?}");
+    assert_eq!(h.geo.call_count(), 3, "полная проба повторена");
+
+    h.geo.ipinfo_agrees();
+    h.geo.now_reports("KZ");
+    let phase = h.probe_now();
+
+    assert!(is_protected(&phase), "{phase:?}");
+    assert_eq!(h.world.signalled(ProcessSignal::Resume), vec![42]);
+    assert!(h.world.signalled(ProcessSignal::Kill).is_empty());
+}
+
+/// Ответ получен — любой, включая расхождение: повтор идёт по расписанию
+/// раз в пять секунд, а не на каждом такте.
+#[test]
+fn a_diverging_ipinfo_is_repeated_on_the_schedule_not_every_tick() {
+    let h = harness();
+    h.geo.ipinfo_names(IPINFO_SAYS);
+    h.tick();
+    let (asked, probed) = (h.ip.call_count(), h.geo.call_count());
+
+    h.tick();
+    h.tick();
+
+    assert_eq!(h.ip.call_count(), asked, "такт не просит проверку заново");
+    assert_eq!(h.geo.call_count(), probed);
+}
+
+/// Расхождение — неудача проверки с подробностью, и трассы ipinfo рядом с трассами
+/// сервисов: журнал показывает, кто что назвал.
+#[test]
+fn an_ipinfo_divergence_is_recorded_as_a_failed_check_with_both_traces() {
+    let h = guarded();
+    h.geo.reports_traces();
+    h.geo.moves_to_address(SERVICES_SAY);
+    h.geo.ipinfo_names(IPINFO_SAYS);
+    h.probe_now();
+
+    let events = h.checks.events();
+    let failed = events
+        .iter()
+        .find(|c| c.outcome == CheckOutcome::Failed)
+        .expect("расхождение пишется как неудача");
+    assert_eq!(
+        failed.detail.as_deref(),
+        Some("Сервисы адреса разошлись: geojs — 198.51.100.231; ipinfo — 198.51.100.99")
+    );
+    assert_eq!(names(&failed.services), ["geojs", "ipinfo"]);
+    assert_eq!(h.controller.phase().action(), GuardAction::Pause);
+}
+
+/// Сервисы и ipinfo сошлись на новом адресе — ничего необычного: решает страна.
+#[test]
+fn an_ipinfo_address_equal_to_the_services_is_decided_as_before() {
+    let h = guarded();
+
+    h.geo.now_reports("RU");
+    let phase = h.probe_now();
+
+    assert!(
+        matches!(
+            &phase,
+            GuardPhase::Danger(UnsafeEvidence::BlockedCountry { .. })
+        ),
+        "{phase:?}"
+    );
+}
+
 // --- недостаточно ------------------------------------------------------------
 
 /// Сервисы молчат, ipinfo назвал прежний адрес: «Помехи», цели работают.

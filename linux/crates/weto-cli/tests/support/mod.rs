@@ -357,6 +357,17 @@ impl ReleaseFetching for FakeReleases {
     }
 }
 
+/// Тестовый ключ подписи релиза: у стенда он и есть ключ релизов.
+pub fn release_keys(seed: u8) -> ring::signature::Ed25519KeyPair {
+    ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
+}
+
+/// Ключ релизов стенда — открытая часть `release_keys(7)`.
+pub fn test_release_key() -> Vec<u8> {
+    use ring::signature::KeyPair;
+    release_keys(7).public_key().as_ref().to_vec()
+}
+
 // --- бинарник -----------------------------------------------------------------------
 
 /// Замена бинарника: куда и что записано.
@@ -367,6 +378,8 @@ pub type Replacement = (PathBuf, Vec<u8>);
 pub struct FakeBinary {
     pub writable: Arc<Mutex<bool>>,
     pub replaced: Arc<Mutex<Vec<Replacement>>>,
+    /// Компонент пути, не годящийся для службы от root; `None` — путь чист.
+    pub untrusted: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Default for FakeBinary {
@@ -374,6 +387,7 @@ impl Default for FakeBinary {
         FakeBinary {
             writable: Arc::new(Mutex::new(true)),
             replaced: Arc::new(Mutex::new(Vec::new())),
+            untrusted: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -389,6 +403,10 @@ impl BinaryFiles for FakeBinary {
             .unwrap()
             .push((executable.to_path_buf(), contents.to_vec()));
         Ok(())
+    }
+
+    fn untrusted_for_root(&self, _executable: &std::path::Path) -> Option<PathBuf> {
+        self.untrusted.lock().unwrap().clone()
     }
 }
 
@@ -511,6 +529,7 @@ impl Bench {
             interfaces: Box::new(interfaces.clone()),
             releases: Box::new(releases.clone()),
             binary: Box::new(binary.clone()),
+            release_key: test_release_key(),
             version: "0.2.0".to_string(),
             sudo_user: None,
             user_paths: Box::new(user_paths.clone()),

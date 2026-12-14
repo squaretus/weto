@@ -1273,6 +1273,15 @@ pub fn service_install(ctx: &Context, io: &mut Io) -> i32 {
             return FAILURE;
         }
     };
+    let scope = scope(ctx);
+    // Системная служба — это root, запускающий файл: если его или каталог над
+    // ним может подменить не-root, установка выдаёт root-права тому, кто подменит.
+    if scope.system {
+        if let Some(path) = ctx.binary.untrusted_for_root(&executable) {
+            say!(io.err, "{}", service::untrusted_binary_text(&path));
+            return FAILURE;
+        }
+    }
     if service::is_build_output(&executable) {
         say!(
             io.err,
@@ -1281,7 +1290,6 @@ pub fn service_install(ctx: &Context, io: &mut Io) -> i32 {
             executable.display()
         );
     }
-    let scope = scope(ctx);
     if let Some(dir) = scope.unit_path.parent() {
         if let Err(error) = std::fs::create_dir_all(dir) {
             say!(io.err, "не создать {}: {error}", dir.display());
@@ -1487,7 +1495,7 @@ pub fn update_install(ctx: &Context, io: &mut Io) -> i32 {
             return FAILURE;
         }
     };
-    let binary = match update::download_verified(ctx.releases.as_ref(), &latest) {
+    let binary = match update::download_verified(ctx.releases.as_ref(), &latest, &ctx.release_key) {
         Ok(binary) => binary,
         Err(error) => {
             say!(io.err, "{error}");

@@ -166,6 +166,9 @@ pub struct FakeGeo {
     asked: Arc<(Mutex<bool>, Condvar)>,
     /// Отчёт несёт трассу ipinfo: тесты журнала отличают её от трасс сервисов адреса.
     traced: Arc<Mutex<bool>>,
+    /// Адрес, который называет сам ipinfo, пока сервисы адреса называют адрес выхода:
+    /// провайдер выпустил один из них другим выходом.
+    ipinfo_address: Arc<Mutex<Option<String>>>,
 }
 
 impl FakeGeo {
@@ -173,6 +176,7 @@ impl FakeGeo {
         FakeGeo {
             exit,
             traced: Arc::new(Mutex::new(false)),
+            ipinfo_address: Arc::new(Mutex::new(None)),
             calls: Arc::new(AtomicUsize::new(0)),
             silent_confirmation: Arc::new(Mutex::new(false)),
             silent_ipinfo: Arc::new(Mutex::new(None)),
@@ -189,6 +193,16 @@ impl FakeGeo {
     /// Отчёты пробы отныне несут трассу ipinfo.
     pub fn reports_traces(&self) {
         *self.traced.lock().unwrap() = true;
+    }
+
+    /// ipinfo называет этот адрес, хотя сервисы адреса называют адрес выхода.
+    pub fn ipinfo_names(&self, address: &str) {
+        *self.ipinfo_address.lock().unwrap() = Some(address.to_string());
+    }
+
+    /// ipinfo снова называет адрес выхода, как и сервисы адреса.
+    pub fn ipinfo_agrees(&self) {
+        *self.ipinfo_address.lock().unwrap() = None;
     }
 
     /// Подтверждающие сервисы молчат — ipinfo ответил, а подтверждения нет.
@@ -303,7 +317,12 @@ impl FakeGeo {
         }
 
         let country = self.exit.country();
-        let address = self.exit.address();
+        let address = self
+            .ipinfo_address
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.exit.address());
 
         if *self.silent_everything.lock().unwrap() {
             return GeoProbeReport {

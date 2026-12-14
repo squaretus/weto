@@ -6,9 +6,10 @@
 //! с одним файлом `weto`. Сверка версий и список хостов доставки — общие
 //! с обновлятором приложения (`weto-update`): расходиться им не положено.
 //!
-//! Защита — та же пара, что у приложения (https и только хосты доставки
-//! GitHub), плюс контрольная сумма из `SHA256SUMS` того же релиза. Сумма
-//! не совпала, её нет или нет ассета — отказ, и текущий бинарник не тронут:
+//! Защита — та же, что у приложения (https, только хосты доставки GitHub),
+//! плюс подпись релиза: `SHA256SUMS.sig` проверяется ключом релизов, и только
+//! подписанный `SHA256SUMS` называет сумму архива. Нет подписи, сумм или
+//! ассета, подпись или сумма не совпали — отказ, и текущий бинарник не тронут:
 //! заменяется он одним `rename`, а до него всё происходит рядом.
 
 use std::io::{self, Read, Write};
@@ -16,15 +17,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use weto_update::installer::is_trusted_url;
+use weto_update::signature::{verified_checksum, SignatureFailure};
+pub use weto_update::signature::{SIGNATURE_ASSET, SUMS_ASSET};
 use weto_update::version::Version;
 
 /// Последний релиз. Черновики и пререлизы GitHub сюда не отдаёт.
 pub const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/squaretus/weto/releases/latest";
-
-/// Имя файла сумм в релизе — как его печатает `sha256sum`.
-pub const SUMS_ASSET: &str = "SHA256SUMS";
 
 /// Имя бинарника внутри архива и в поставке.
 pub const BINARY_NAME: &str = "weto";
@@ -112,6 +111,9 @@ pub trait BinaryFiles: Send + Sync {
     fn writable(&self, directory: &Path) -> bool;
     /// Записать новый бинарник рядом и переименовать поверх старого.
     fn replace(&self, executable: &Path, contents: &[u8]) -> io::Result<()>;
+    /// Компонент пути бинарника, из-за которого его нельзя доверить службе
+    /// от root (чужой владелец, запись для остальных); `None` — цепочка чиста.
+    fn untrusted_for_root(&self, executable: &Path) -> Option<PathBuf>;
 }
 
 pub struct DiskBinary;
@@ -128,6 +130,10 @@ impl BinaryFiles for DiskBinary {
 
     fn replace(&self, executable: &Path, contents: &[u8]) -> io::Result<()> {
         replace_file(executable, contents)
+    }
+
+    fn untrusted_for_root(&self, executable: &Path) -> Option<PathBuf> {
+        crate::service::untrusted_component(executable, 0, Path::new("/"))
     }
 }
 
@@ -218,23 +224,8 @@ pub fn known_version(text: &str) -> Option<Version> {
     Version::parse(text).filter(|version| *version != Version::parse("0.0.0").expect("версия"))
 }
 
-/// Сумма файла из `SHA256SUMS`: строки `<hex>  <имя>`, в двоичном режиме —
-/// `<hex> *<имя>`. Имя сверяется целиком.
-pub fn checksum_for(sums: &str, name: &str) -> Option<String> {
-    sums.lines().find_map(|line| {
-        let (hash, file) = line.trim().split_once(char::is_whitespace)?;
-        let file = file.trim_start().trim_start_matches('*');
-        (file == name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
-            .then(|| hash.to_ascii_lowercase())
-    })
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
+// Разбор `SHA256SUMS` и сумма — общие для всех путей обновления.
+pub use weto_update::signature::{checksum_for, sha256_hex};
 
 /// Бинарник `weto` из архива. Внутри обязан быть ровно один файл `weto`
 /// (`./weto` — тоже он): архив собирает `tar -C … weto`, и всё лишнее в нём —
@@ -326,9 +317,15 @@ pub fn without_asset_text(version: &Version) -> String {
 
 /// Скачать и проверить новый бинарник. Ничего не пишет на диск: замена —
 /// забота того, кто зовёт, и только после того, как здесь всё сошлось.
+///
+/// Порядок: подписанный `SHA256SUMS` (ключ релизов `public_key`) → ожидаемая
+/// сумма ассета, имя которого построено из версии тега → архив → сумма
+/// архива. Нет подписи или суммы, любое несовпадение — отказ; архив при
+/// неподписанном релизе не скачивается вовсе.
 pub fn download_verified(
     fetcher: &dyn ReleaseFetching,
     release: &Release,
+    public_key: &[u8],
 ) -> Result<Vec<u8>, String> {
     let name = asset_name(&release.version);
     let refused = |reason: String| format!("{reason} — ничего не заменено");
@@ -337,10 +334,14 @@ pub fn download_verified(
     let archive_url = release
         .asset(&name)
         .ok_or_else(|| refused(format!("в релизе {version} нет файла {name}")))?;
-    let sums_url = release.asset(SUMS_ASSET).ok_or_else(|| {
-        format!("в релизе {version} нет {SUMS_ASSET} — без контрольной суммы ничего не заменено")
-    })?;
-    for (url, file) in [(archive_url, name.as_str()), (sums_url, SUMS_ASSET)] {
+    let unsigned = || refused(SignatureFailure::Unsigned.text());
+    let sums_url = release.asset(SUMS_ASSET).ok_or_else(unsigned)?;
+    let signature_url = release.asset(SIGNATURE_ASSET).ok_or_else(unsigned)?;
+    for (url, file) in [
+        (archive_url, name.as_str()),
+        (sums_url, SUMS_ASSET),
+        (signature_url, SIGNATURE_ASSET),
+    ] {
         if !is_trusted_url(url, file) {
             return Err(refused(format!("ссылка на {file} ведёт не на GitHub")));
         }
@@ -352,13 +353,14 @@ pub fn download_verified(
             .map_err(|error| refused(format!("не удалось скачать {file}: {error}")))
     };
     let sums = download(sums_url, SUMS_ASSET)?;
-    let expected = checksum_for(&String::from_utf8_lossy(&sums), &name)
-        .ok_or_else(|| refused(format!("в {SUMS_ASSET} нет суммы для {name}")))?;
+    let signature = download(signature_url, SIGNATURE_ASSET)?;
+    let expected = verified_checksum(public_key, &sums, &signature, &name)
+        .map_err(|failure| refused(failure.text()))?;
     let archive = download(archive_url, &name)?;
     if sha256_hex(&archive) != expected {
-        return Err(refused(format!(
-            "контрольная сумма {name} не совпала с {SUMS_ASSET}"
-        )));
+        return Err(refused(
+            SignatureFailure::ChecksumMismatch(name.clone()).text(),
+        ));
     }
     extract_binary(&archive).map_err(|detail| refused(format!("архив {name} не годится: {detail}")))
 }

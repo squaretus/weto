@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "about": [
+    "Проверка подписи релиза: подпись Ed25519 поверх точных байтов SHA256SUMS, ассет SHA256SUMS.sig — 64 сырых байта подписи.",
+    "Ключ здесь тестовый и годится только для этих случаев; ключ релизов — shared/release/signing-public-key.txt.",
+    "Все значения — base64. Хэши в SHA256SUMS выдуманы."
+  ],
+  "testPublicKey": "luqRD7KLjv+qMYBwmX1/QzkiQHY/gJFL3tULezopMBM=",
+  "otherPublicKey": "XMZJPDhC8V8d2h8aSPuLwUYRDpi5Ij8MozlT3hszEmg=",
+  "sums": "MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSAgV2V0by05LjEuMC5wa2cKMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiAgd2V0by1jbGktOS4xLjAtbGludXgteDg2XzY0LnRhci5negozMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzICB3ZXRvLTkuMS4wLXg4Nl82NC1saW51eC50YXIuenN0Cg==",
+  "signature": "+Oa9Nea91u0dgzgO57ERJCDVxutXy7dE6oB5rtVyZ3WF2GDh3hMsmRPks9coU7Vztk+l1K5lHg+y6Ffl5mLkDQ==",
+  "cases": [
+    { "name": "подпись верна, ассет есть", "key": "test", "tamper": null, "asset": "Weto-9.1.0.pkg", "expect": { "kind": "ok", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" } },
+    { "name": "подпись верна, ассета нет в SHA256SUMS", "key": "test", "tamper": null, "asset": "Weto-9.2.0.pkg", "expect": { "kind": "assetMissing" } },
+    { "name": "чужой ключ", "key": "other", "tamper": null, "asset": "Weto-9.1.0.pkg", "expect": { "kind": "badSignature" } },
+    { "name": "SHA256SUMS изменён после подписи", "key": "test", "tamper": "flipFirstByteOfSums", "asset": "Weto-9.1.0.pkg", "expect": { "kind": "badSignature" } },
+    { "name": "подпись испорчена", "key": "test", "tamper": "flipFirstByteOfSignature", "asset": "Weto-9.1.0.pkg", "expect": { "kind": "badSignature" } },
+    { "name": "подписи нет", "key": "test", "tamper": "emptySignature", "asset": "Weto-9.1.0.pkg", "expect": { "kind": "badSignature" } }
+  ]
+}

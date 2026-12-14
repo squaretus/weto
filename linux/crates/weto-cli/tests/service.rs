@@ -159,6 +159,120 @@ fn a_root_install_uses_the_system_manager() {
         .ends_with("охрана запущена: weto.service; лог — journalctl -u weto -f\n"));
 }
 
+/// Системная служба запускает weto от root: бинарник и каталоги над ним,
+/// которые может подменить не-root, превращают установку в повышение прав.
+#[test]
+fn a_root_install_refuses_a_binary_that_others_can_replace() {
+    let bench = Bench::new().run_by_root();
+    *bench.binary.untrusted.lock().unwrap() = Some(PathBuf::from("/home/square/bin"));
+
+    let output = bench.run(&["service", "install"]);
+
+    assert_eq!(output.code, 1);
+    assert_eq!(
+        output.err,
+        "Системная служба запускает weto от root, поэтому файл и его каталоги должны \
+         принадлежать root и быть закрыты для записи остальным: /home/square/bin. \
+         Установите weto в /usr/local/bin.\n"
+    );
+    assert!(output.out.is_empty(), "{}", output.out);
+    assert!(
+        !bench
+            .home
+            .path()
+            .join("system/etc/systemd/system/weto.service")
+            .exists(),
+        "юнит записан"
+    );
+    assert!(bench.commands.calls().is_empty(), "systemctl вызван");
+}
+
+/// Пользовательская служба живёт под тем же пользователем, что и бинарник.
+#[test]
+fn a_user_install_does_not_care_who_owns_the_binary() {
+    let bench = Bench::new();
+    *bench.binary.untrusted.lock().unwrap() = Some(PathBuf::from("/home/square/bin"));
+
+    assert_eq!(bench.run(&["service", "install"]).code, 0);
+}
+
+/// Проверка на настоящих файлах: «свой» владелец — тот, кто запустил тест,
+/// и по нему же ловится «чужой» — root в тесте не нужен.
+mod ownership {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use weto_cli::service::untrusted_component;
+
+    fn mode(path: &Path, bits: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    }
+
+    /// `top/a/b/weto`: у каждого уровня права 0755, владелец — мы.
+    fn tree() -> (tempfile::TempDir, std::path::PathBuf, u32) {
+        let top = tempfile::tempdir().unwrap();
+        let binary = top.path().join("a/b/weto");
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, "").unwrap();
+        for path in [
+            top.path(),
+            &top.path().join("a"),
+            &top.path().join("a/b"),
+            &binary,
+        ] {
+            mode(path, 0o755);
+        }
+        // SAFETY: geteuid не имеет побочных эффектов.
+        let me = unsafe { libc::geteuid() };
+        (top, binary.canonicalize().unwrap(), me)
+    }
+
+    fn check(binary: &Path, owner: u32, top: &tempfile::TempDir) -> Option<std::path::PathBuf> {
+        untrusted_component(binary, owner, &top.path().canonicalize().unwrap())
+    }
+
+    #[test]
+    fn a_closed_chain_of_the_right_owner_is_trusted() {
+        let (top, binary, me) = tree();
+
+        assert_eq!(check(&binary, me, &top), None);
+    }
+
+    #[test]
+    fn a_directory_writable_by_the_group_or_everyone_is_named() {
+        for bits in [0o775, 0o757, 0o777] {
+            let (top, binary, me) = tree();
+            let a = binary.parent().unwrap().parent().unwrap().to_path_buf();
+            mode(&a, bits);
+
+            assert_eq!(check(&binary, me, &top), Some(a), "режим {bits:o}");
+        }
+    }
+
+    #[test]
+    fn a_binary_writable_by_others_is_named() {
+        let (top, binary, me) = tree();
+        mode(&binary, 0o666);
+
+        assert_eq!(check(&binary, me, &top), Some(binary));
+    }
+
+    #[test]
+    fn another_owner_is_named_starting_with_the_binary() {
+        let (top, binary, me) = tree();
+
+        assert_eq!(check(&binary, me + 1, &top), Some(binary));
+    }
+
+    #[test]
+    fn a_binary_that_cannot_be_read_is_not_trusted() {
+        let (top, binary, me) = tree();
+        std::fs::remove_file(&binary).unwrap();
+
+        assert_eq!(check(&binary, me, &top), Some(binary));
+    }
+}
+
 #[test]
 fn installing_from_a_build_directory_warns() {
     let mut bench = Bench::new();

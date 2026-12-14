@@ -23,3 +23,5 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Подпись тестового релиза; тот же ring, что у weto-update.
+ring = "0.17"
