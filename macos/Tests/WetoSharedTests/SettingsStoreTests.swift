@@ -360,6 +360,25 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertFalse((secrets.read(account: Constants.ipServiceSecretsAccount) ?? "").contains("k3y-value-77"))
     }
 
+    /// Запись секретов не разобралась: охрана читает её как пустую, но писать поверх нельзя —
+    /// пустая перезапись стёрла бы то, что в ней было, вместе с чужими значениями.
+    func test_a_corrupted_secrets_record_is_never_overwritten() {
+        let secrets = InMemorySecretStore()
+        secrets.write("{не json", account: Constants.ipServiceSecretsAccount)
+        let store = SettingsStore(defaults: defaults, secrets: secrets)
+
+        let result = store.addIPService(keyed("myip"), secretValues: ["X-Key": "k3y"])
+
+        guard case .failure(.secretsNotSaved) = result else { return XCTFail("\(result)") }
+        XCTAssertEqual(secrets.read(account: Constants.ipServiceSecretsAccount), "{не json")
+        XCTAssertEqual(store.ipServices.map(\.name), ["geojs"], "сервис без своего ключа не добавляется")
+
+        // Сервис без секретных значений ничего не пишет и добавляется как обычно.
+        XCTAssertTrue(store.addIPService(keyed("plain")).isSuccess)
+        XCTAssertTrue(store.removeIPService(store.ipService(named: "plain")!.id).isSuccess)
+        XCTAssertEqual(secrets.read(account: Constants.ipServiceSecretsAccount), "{не json")
+    }
+
     /// Правка списка — не изменение конфигурации охраны: цели и вердикт она не трогает.
     func test_editing_the_list_is_not_a_guard_configuration_change() {
         let store = makeStore()

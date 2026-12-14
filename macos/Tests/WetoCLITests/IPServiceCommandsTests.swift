@@ -405,6 +405,23 @@ final class IPServiceCommandsTests: XCTestCase {
         XCTAssertTrue(h.guardProcess.checksRequested.isEmpty)
     }
 
+    /// Локальная улика (туннель не поднят) весомее расхождения сервисов: она завершает цели,
+    /// а «не доказано» только ставило бы их на паузу.
+    func test_check_without_a_guard_keeps_the_local_evidence_over_a_disagreement() {
+        h.run("target add claude")
+        h.run("vpn set --tunnel wg0")
+        h.ipServer.serve(myip, "198.51.100.7")
+        h.settings.addIPService(IPService.custom(name: "myip", url: myip, jsonField: nil, headers: []))
+        h.output.reset()
+
+        XCTAssertEqual(h.run("check"), ExitCode.notRunning)
+
+        XCTAssertTrue(h.output.lines.contains(
+            "Вердикт:  VPN-туннель wg0 не поднят — работающая охрана завершила бы цели"
+        ), all)
+        XCTAssertTrue(h.output.lines.contains { $0.hasPrefix("Адрес:") }, "расхождение всё равно показано: \(all)")
+    }
+
     // MARK: - Аргументы и справка
 
     func test_bad_arguments_exit_with_two() {

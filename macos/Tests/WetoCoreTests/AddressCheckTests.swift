@@ -166,6 +166,31 @@ final class AddressCheckTests: XCTestCase {
 
     // MARK: - Тексты
 
+    /// Тексты отказов одни и те же в журнале проверок и в проверке при добавлении — канон Linux.
+    func test_the_failure_texts_are_the_ones_of_the_verdict() {
+        XCTAssertEqual(IPServiceFailure.http(301).displayText, "Сервис отказал: 301")
+        XCTAssertEqual(IPServiceFailure.transport("нет сети").displayText, "Сервис не ответил: нет сети")
+        XCTAssertEqual(IPServiceFailure.missingField("data.ip").displayText, "В ответе нет поля data.ip")
+        XCTAssertEqual(
+            IPServiceFailure.notAnAddress.displayText,
+            "Ответ не похож на адрес IPv4. Если сервис отвечает JSON, укажите поле с адресом"
+        )
+        XCTAssertEqual(
+            IPServiceFailure.ipv6.displayText,
+            "Сервис вернул адрес IPv6, а охрана сравнивает адреса IPv4. "
+                + "У большинства сервисов есть отдельный адрес для IPv4 — обычно поддомен v4 или ipv4, или параметр в URL"
+        )
+    }
+
+    func test_the_disagreement_of_a_check_is_explained_by_its_reason_text() {
+        let report = AddressCheckReport(
+            readings: [reading("a", "203.0.113.28"), reading("b", "198.51.100.7")], checkedAt: Date()
+        )
+        XCTAssertEqual(
+            report.failureDetail, "Сервисы адреса разошлись: a — 203.0.113.28; b — 198.51.100.7"
+        )
+    }
+
     func test_the_disagreement_reason_names_every_group() {
         let reason = UnprovenReason.ipServicesDisagree([
             AddressGroup(address: "203.0.113.28", services: ["geojs", "myip"]),
@@ -197,7 +222,7 @@ final class AddressCheckTests: XCTestCase {
         XCTAssertEqual(report.agreement, .insufficient)
         XCTAssertEqual(
             report.failureDetail,
-            "сервисы адреса не дали согласия: geojs — таймаут запроса; x — таймаут запроса"
+            "geojs — Сервис не ответил: таймаут запроса; x — Сервис не ответил: таймаут запроса"
         )
         XCTAssertNil(
             AddressCheckReport(readings: [reading("geojs", "203.0.113.28")], checkedAt: Date()).failureDetail

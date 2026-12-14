@@ -98,7 +98,7 @@ final class CheckLogStoreTests: XCTestCase {
 
         XCTAssertEqual(log.all.first?.trigger, .addressChanged)
         XCTAssertEqual(CheckEvent.Trigger.addressChanged.rawValue, "addressChanged")
-        XCTAssertEqual(CheckEvent.Trigger.addressChanged.displayText, "сервисы адреса назвали новый адрес")
+        XCTAssertEqual(CheckEvent.Trigger.addressChanged.displayText, "сменился адрес")
     }
 
     func test_capacity_is_fifty_and_the_freshest_stay() {

@@ -40,7 +40,7 @@ public struct CheckEvent: Codable, Equatable, Identifiable, Sendable {
             case .schedule: return "расписание"
             case .settingsChange: return "правка настроек"
             case .startupRecovery: return "восстановление после падения"
-            case .addressChanged: return "сервисы адреса назвали новый адрес"
+            case .addressChanged: return "сменился адрес"
             }
         }
     }

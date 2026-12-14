@@ -400,6 +400,12 @@ public final class SettingsStore {
 
     private func writeIPServiceSecrets(_ record: IPServiceSecrets) -> Result<Void, IPServiceListError> {
         guard record != _ipServiceSecrets else { return .success(()) }
+        // Испорченная запись читается как пустая, и писать поверх неё нельзя: из неё ушли бы
+        // значения, которых охрана не видит, но которые пользователь мог бы восстановить.
+        if let stored = secrets.read(account: Constants.ipServiceSecretsAccount),
+           (try? JSONDecoder().decode(IPServiceSecrets.self, from: Data(stored.utf8))) == nil {
+            return .failure(.secretsNotSaved("запись секретных заголовков испорчена и не перезаписана"))
+        }
         let text: String?
         if record.isEmpty {
             text = nil

@@ -41,6 +41,11 @@ check "настройки" 'Preferences/com.weto.shared.plist' \
     "$MAINTENANCE" 'removePersistentDomain'
 check "токен ipinfo" 'delete-generic-password' \
     "$MAINTENANCE" 'secrets\.write\(nil'
+check "значения секретных заголовков сервисов адреса" \
+    'delete-generic-password -s com.weto.ipinfo -a ip-service-secrets' \
+    "$MAINTENANCE" 'secrets\.write\(nil, account: Constants\.ipServiceSecretsAccount'
+grep -q 'ipServiceSecretsAccount = "ip-service-secrets"' Sources/WetoCore/Constants.swift \
+    || fail "account секретов сервисов адреса в коде разошёлся со скриптом"
 check "LaunchDaemon демона" 'LaunchDaemons/com.weto.helper.plist' \
     "$CONFIGURATION" 'daemonPlistPath: "/Library/LaunchDaemons/'
 check "бинарник демона" 'PrivilegedHelperTools/com.weto.helper' \

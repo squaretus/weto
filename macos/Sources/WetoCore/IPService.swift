@@ -87,10 +87,11 @@ public struct IPService: Codable, Equatable, Sendable, Identifiable {
         jsonField?.trimmingCharacters(in: .whitespaces).nilIfEmpty
     }
 
-    /// Адрес годен для запроса: http(s) и хост.
+    /// Адрес годен для запроса: только https (секретные заголовки не должны идти
+    /// открытым текстом) и хост.
     public static func isValidURL(_ text: String) -> Bool {
         guard let url = URL(string: text.trimmingCharacters(in: .whitespaces)),
-              let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              url.scheme?.lowercased() == "https",
               let host = url.host, !host.isEmpty
         else { return false }
         return true
@@ -122,7 +123,7 @@ public enum IPServiceListError: Error, Equatable, Sendable {
             return "Встроенный сервис geojs удалить нельзя — его можно выключить, когда активен другой сервис"
         case .duplicateName: return "Сервис с таким именем уже есть"
         case .emptyName: return "Введите название сервиса"
-        case .invalidURL: return "Адрес сервиса должен начинаться с http:// или https://"
+        case .invalidURL: return "Адрес сервиса должен начинаться с https://"
         case .notFound: return "Такого сервиса нет"
         case .secretsNotSaved(let detail): return "Не удалось сохранить секретные заголовки: \(detail)"
         }

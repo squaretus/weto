@@ -23,13 +23,16 @@ public enum IPServiceFailure: Error, Equatable, Sendable {
     /// Охрана сравнивает адреса IPv4: у IPv6 выход — другой.
     case ipv6
 
+    /// Один текст и для журнала проверок, и для проверки при добавлении сервиса.
     public var displayText: String {
         switch self {
-        case .http(let code): return "HTTP \(code)"
-        case .transport(let text): return text
-        case .missingField(let path): return "в ответе нет поля \(path)"
-        case .notAnAddress: return "ответ не похож на адрес IPv4"
-        case .ipv6: return "вернул адрес IPv6"
+        case .http(let code): return "Сервис отказал: \(code)"
+        case .transport(let text): return "Сервис не ответил: \(text)"
+        case .missingField(let path): return "В ответе нет поля \(path)"
+        case .notAnAddress: return "Ответ не похож на адрес IPv4. Если сервис отвечает JSON, укажите поле с адресом"
+        case .ipv6:
+            return "Сервис вернул адрес IPv6, а охрана сравнивает адреса IPv4. "
+                + "У большинства сервисов есть отдельный адрес для IPv4 — обычно поддомен v4 или ipv4, или параметр в URL"
         }
     }
 }
@@ -110,8 +113,7 @@ public struct AddressCheckReport: Equatable, Sendable {
                 guard case .failure(let failure) = reading.answer else { return nil }
                 return "\(reading.name) — \(failure.displayText)"
             }
-            let head = "сервисы адреса не дали согласия"
-            return reasons.isEmpty ? head : head + ": " + reasons.joined(separator: "; ")
+            return reasons.isEmpty ? "сервисы адреса не дали согласия" : reasons.joined(separator: "; ")
         }
     }
 }

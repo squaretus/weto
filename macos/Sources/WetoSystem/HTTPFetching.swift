@@ -58,13 +58,18 @@ public struct HTTPTransportError: LocalizedError {
 public struct URLSessionHTTPFetcher: HTTPFetching {
 
     private let configuration: URLSessionConfiguration
+    private let followRedirects: Bool
 
-    public init(timeout: TimeInterval = Constants.geoRequestTimeoutSeconds) {
+    /// `followRedirects: false` — для запросов с секретными заголовками (сервисы адреса):
+    /// перенаправление на чужой хост унесло бы их с собой. Ответ 3xx тогда остаётся ответом
+    /// и читается как отказ по коду.
+    public init(timeout: TimeInterval = Constants.geoRequestTimeoutSeconds, followRedirects: Bool = true) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         configuration.urlCache = nil
         configuration.timeoutIntervalForRequest = timeout
         self.configuration = configuration
+        self.followRedirects = followRedirects
     }
 
     public func fetch(from url: URL, headers: [String: String]) async throws -> HTTPResponse {
@@ -74,7 +79,7 @@ public struct URLSessionHTTPFetcher: HTTPFetching {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
-        let metrics = MetricsCollector()
+        let metrics = MetricsCollector(followRedirects: followRedirects)
         let session = URLSession(configuration: configuration, delegate: metrics, delegateQueue: nil)
         // Сессия держит делегата сильной ссылкой до инвалидации: без неё и делегат,
         // и соединение жили бы до конца процесса.
@@ -114,6 +119,20 @@ private final class MetricsCollector: NSObject, URLSessionDataDelegate, @uncheck
     private var buffers: [Int: Data] = [:]
     private var phases: [Int: NetworkPhases] = [:]
     private var continuations: [Int: CheckedContinuation<(Data, URLResponse), Error>] = [:]
+    private let followRedirects: Bool
+
+    init(followRedirects: Bool) {
+        self.followRedirects = followRedirects
+    }
+
+    /// `nil` в `completionHandler` — не идти по `Location`: задача завершается самим ответом 3xx.
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(followRedirects ? request : nil)
+    }
 
     func register(_ task: URLSessionTask, continuation: CheckedContinuation<(Data, URLResponse), Error>) {
         lock.lock(); continuations[task.taskIdentifier] = continuation; buffers[task.taskIdentifier] = Data(); lock.unlock()

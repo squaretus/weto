@@ -30,6 +30,8 @@ rm -rf "$HOME/Library/Caches/com.weto.app"
 # Журнал завершений: с переездом из plist настроек он живёт отдельным файлом.
 rm -rf "$HOME/Library/Application Support/weto"
 security delete-generic-password -s com.weto.ipinfo -a token 2>/dev/null || true
+# Значения секретных заголовков сервисов адреса — отдельная запись того же сервиса Keychain.
+security delete-generic-password -s com.weto.ipinfo -a ip-service-secrets 2>/dev/null || true
 
 tccutil reset All "$LABEL" 2>/dev/null || true
 sudo pkgutil --forget com.weto.pkg 2>/dev/null || true

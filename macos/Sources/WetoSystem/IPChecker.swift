@@ -33,7 +33,12 @@ public struct IPChecker: IPChecking {
 
     private let fetcher: HTTPFetching
 
-    public init(fetcher: HTTPFetching = URLSessionHTTPFetcher(timeout: Constants.geoRequestTimeoutSeconds)) {
+    /// Без перенаправлений: заголовки запроса бывают секретными, и уходить с ним на чужой хост нельзя.
+    public init(
+        fetcher: HTTPFetching = URLSessionHTTPFetcher(
+            timeout: Constants.geoRequestTimeoutSeconds, followRedirects: false
+        )
+    ) {
         self.fetcher = fetcher
     }
 

@@ -103,6 +103,22 @@ public struct JournalExport: Codable, Equatable, Sendable {
         public let builtin: Bool
         public let headers: [Header]
 
+        /// `jsonField` без значения — `null`, а не пропущенный ключ: так печатает serde,
+        /// и набор ключей у платформ обязан совпадать (общая фикстура).
+        public func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(name, forKey: .name)
+            try container.encode(url, forKey: .url)
+            try container.encode(jsonField, forKey: .jsonField)
+            try container.encode(enabled, forKey: .enabled)
+            try container.encode(builtin, forKey: .builtin)
+            try container.encode(headers, forKey: .headers)
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case name, url, jsonField, enabled, builtin, headers
+        }
+
         public init(_ service: IPService) {
             name = service.name
             url = service.url

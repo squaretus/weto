@@ -785,14 +785,14 @@ final class CLI {
 
         let probe = env.makeProbe(settings)
         let report = disagreement == nil ? Self.waitFor { await probe.probe() } : nil
-        let decision: GuardDecision
-        if let disagreement {
+        // Сначала политика: локальная улика (приложение закрыто, туннель не поднят) и «охрана
+        // выключена» решают раньше сети. Расхождение заменяет только «не доказано».
+        var decision = GuardPolicy.decide(GuardSignals(
+            isEnabled: settings.isEnabled, vpn: app, tunnel: tunnel,
+            geo: report?.outcome ?? .unavailable(""), config: settings.guardConfig
+        ))
+        if let disagreement, case .unproven = decision {
             decision = .unproven(.ipServicesDisagree(disagreement))
-        } else {
-            decision = GuardPolicy.decide(GuardSignals(
-                isEnabled: settings.isEnabled, vpn: app, tunnel: tunnel,
-                geo: report?.outcome ?? .unavailable(""), config: settings.guardConfig
-            ))
         }
 
         out(StatusText.notRunning)

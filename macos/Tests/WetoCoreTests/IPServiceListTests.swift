@@ -34,8 +34,12 @@ final class IPServiceListTests: XCTestCase {
             list.add(IPService.custom(name: "a", url: "ftp://e.example/ip", jsonField: nil, headers: [])).failureValue,
             .invalidURL
         )
+        XCTAssertEqual(
+            list.add(IPService.custom(name: "a", url: "http://e.example/ip", jsonField: nil, headers: [])).failureValue,
+            .invalidURL
+        )
         XCTAssertEqual(IPServiceListError.emptyName.displayText, "Введите название сервиса")
-        XCTAssertEqual(IPServiceListError.invalidURL.displayText, "Адрес сервиса должен начинаться с http:// или https://")
+        XCTAssertEqual(IPServiceListError.invalidURL.displayText, "Адрес сервиса должен начинаться с https://")
         XCTAssertEqual(IPServiceListError.notFound.displayText, "Такого сервиса нет")
     }
 
@@ -105,9 +109,11 @@ final class IPServiceListTests: XCTestCase {
         XCTAssertEqual(decoded.headers.first?.value, "open")
     }
 
-    func test_the_url_must_be_http_with_a_host() {
+    func test_the_url_must_be_https_with_a_host() {
         XCTAssertTrue(IPService.isValidURL("https://api.example/ip?key=1"))
-        XCTAssertTrue(IPService.isValidURL("http://api.example/ip"))
+        XCTAssertTrue(IPService.isValidURL("HTTPS://api.example/ip"))
+        XCTAssertFalse(IPService.isValidURL("http://api.example/ip"))
+        XCTAssertFalse(IPService.isValidURL("https://"))
         XCTAssertFalse(IPService.isValidURL("api.example/ip"))
         XCTAssertFalse(IPService.isValidURL("ftp://api.example/ip"))
         XCTAssertFalse(IPService.isValidURL(""))

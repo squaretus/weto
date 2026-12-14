@@ -46,10 +46,11 @@ public final class GuardVM {
     /// Итог последней проверки адреса: что назвал каждый сервис и к чему они пришли.
     public private(set) var lastAddressCheck: AddressCheckReport?
 
-    /// Время последней проверки — адреса или полной пробы: что свежее.
-    public var lastCheckedAt: Date? {
-        [lastAddressCheck?.checkedAt, lastReport?.checkedAt].compactMap { $0 }.max()
-    }
+    /// Когда закончилась последняя проверка целиком — вместе с полной пробой, если она пошла,
+    /// и после применения её ответа. Время промежуточной проверки адреса сюда не входит:
+    /// `weto check` ждёт именно эту отметку и иначе печатал бы паузу «Адрес сменился…»,
+    /// пока ipinfo ещё летит.
+    public private(set) var lastCheckedAt: Date?
 
     /// Идёт проверка, запрошенная пользователем.
     public private(set) var isProbing = false
@@ -221,6 +222,7 @@ public final class GuardVM {
             onPhase: { [weak self] phase, effect, origin in self?.apply(phase, effect: effect, origin: origin) },
             onReport: { [weak self] report in self?.receive(report) },
             onAddressCheck: { [weak self] check in self?.lastAddressCheck = check },
+            onCheckFinished: { [weak self] moment in self?.lastCheckedAt = moment },
             onCheck: { [weak self] check in self?.checkLog.record(check) }
         )
 

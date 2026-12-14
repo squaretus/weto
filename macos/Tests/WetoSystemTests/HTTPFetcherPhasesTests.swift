@@ -16,6 +16,13 @@ private func readRequestHeaders(_ fd: Int32) {
     }
 }
 
+private final class ReachedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reached = false
+    var value: Bool { lock.lock(); defer { lock.unlock() }; return reached }
+    func set() { lock.lock(); reached = true; lock.unlock() }
+}
+
 final class HTTPFetcherPhasesTests: XCTestCase {
 
     /// Сокет, который слушает, но никогда не отвечает: соединение проходит через backlog,
@@ -104,6 +111,65 @@ final class HTTPFetcherPhasesTests: XCTestCase {
         // на loopback открывается быстрее миллисекунды и округляется в тот же ноль.
         let second = try await fetcher.fetch(from: url, headers: [:])
         XCTAssertEqual(second.statusCode, 200, "ответ пришёл новым соединением")
+    }
+
+    /// Сервер `origin` отвечает 301 на сервер `target`; `target` отвечает 200.
+    /// Возвращает порты и признак того, что до `target` кто-то дошёл.
+    private func redirectingPair() throws -> (originPort: UInt16, targetPort: UInt16, close: () -> Void, targetReached: () -> Bool) {
+        let (origin, originPort) = try silentListener()
+        let (target, targetPort) = try silentListener()
+        let flag = ReachedFlag()
+        Thread {
+            let client = accept(origin, nil, nil)
+            guard client >= 0 else { return }
+            readRequestHeaders(client)
+            let text = "HTTP/1.1 301 Moved Permanently\r\nLocation: http://127.0.0.1:\(targetPort)/\r\n"
+                + "Content-Length: 0\r\nConnection: close\r\n\r\n"
+            _ = text.withCString { write(client, $0, strlen($0)) }
+            close(client)
+        }.start()
+        Thread {
+            let client = accept(target, nil, nil)
+            guard client >= 0 else { return }
+            flag.set()
+            readRequestHeaders(client)
+            let text = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            _ = text.withCString { write(client, $0, strlen($0)) }
+            close(client)
+        }.start()
+        return (originPort, targetPort, { close(origin); close(target) }, { flag.value })
+    }
+
+    /// Запросы к сервисам адреса несут секретные заголовки: перенаправление на чужой
+    /// хост отдало бы их ему. Ответ 3xx остаётся ответом и читается как отказ по коду.
+    func test_a_fetcher_that_does_not_follow_redirects_reports_the_3xx_and_never_calls_the_target() async throws {
+        let pair = try redirectingPair()
+        defer { pair.close() }
+        let fetcher = URLSessionHTTPFetcher(timeout: 2, followRedirects: false)
+
+        do {
+            _ = try await fetcher.fetch(
+                from: URL(string: "http://127.0.0.1:\(pair.originPort)/")!, headers: ["X-Key": "k3y"]
+            )
+            XCTFail("3xx без перенаправления — отказ по коду")
+        } catch let failure as HTTPFetchError {
+            XCTAssertEqual(failure.statusCode, 301)
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertFalse(pair.targetReached(), "до адреса из Location запрос не дошёл")
+    }
+
+    /// Пробы ipinfo и подтверждения перенаправлениям следуют как и раньше.
+    func test_a_default_fetcher_still_follows_redirects() async throws {
+        let pair = try redirectingPair()
+        defer { pair.close() }
+
+        let answer = try await URLSessionHTTPFetcher(timeout: 2).fetch(
+            from: URL(string: "http://127.0.0.1:\(pair.originPort)/")!, headers: [:]
+        )
+
+        XCTAssertEqual(answer.statusCode, 200)
+        XCTAssertTrue(pair.targetReached())
     }
 
     func test_successful_request_carries_all_phases() async throws {
