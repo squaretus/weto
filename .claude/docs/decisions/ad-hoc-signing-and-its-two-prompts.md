@@ -47,4 +47,13 @@ known, accepted cost, not an oversight.
   `com.weto.helper`. That can only be observed on a real update cycle; CI cannot see it.
 - Files written by `postinstall` are not in the package receipt, so `pkgutil --forget` knows
   nothing about them. `Resources/uninstall-weto.sh` removes them explicitly, and
-  `launch-agent-contract.sh` checks that it does.
+  `launch-agent-contract.sh` checks that it does. Since the helper hardening that list also has
+  `/var/db/weto/client-cdhash` (inside `/var/db/weto`), the authorization right
+  `com.weto.helper.uninstall` (`security authorizationdb remove`) and the Keychain item
+  `ip-service-secrets` of the service `com.weto.ipinfo`.
+- The unstable identity is also why the app is now signed with hardened runtime and why the helper
+  trusts a pinned cdhash instead of a path: see
+  [release-signing-without-team-id](release-signing-without-team-id.md). `postinstall` rewrites the
+  pin on every install — each build has its own cdhash — so ad-hoc signing and the pin are
+  load-bearing together. A new Keychain item (`ip-service-secrets`) falls under the same
+  per-update prompt by the same mechanism (expected, not yet observed).

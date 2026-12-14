@@ -18,27 +18,28 @@ Test targets declared in `macos/Package.swift` (`macos/Tests/<name>/`):
 
 | Target | Depends on | Covers |
 | --- | --- | --- |
-| `module-boundary-contract.sh` | все модули macOS | разрешённые импорты по слоям: ядро без системы, `WetoSystem` без UI |
-| `WetoCoreTests` | `WetoCore` | policy decisions (`GuardPolicy`, `GuardPolicyLocal`), `ProcessMatcher`, `IPRange`, geo response parsing, `GuardMachineTests` (the pause/kill reducer against `shared/fixtures/guard-transitions.json`), `VPNTunnelStatusTests`, `TerminalReturnTrackerTests` (цикл возврата цели в терминал) |
-| `WetoSystemTests` | `WetoSystem`, `WetoCore` | boundary adapters: `GeoProbe` (`HTTPFetcherPhasesTests` for DNS/connect/TLS/first-byte timing and `test_a_silent_pooled_connection_is_not_reused_by_the_next_request` — a local server that answers only on a second connection), `KeychainStore`, `FileSecretStoreTests`, `NetworkEventSource`, `NetworkSnapshotReader` (route + raised interfaces), process listing, `ProcessSignalerTests` (signal order and delivery), `TerminalLocatorTests`, `TerminalForegroundReturnerTests` (панель по терминалу, скрипты AppleScript, проверки бинарника и каталога сокетов, отказ от root), `TerminalModeKeeperTests` (raw mode captured on a real pty comes back after a shell-like change), `ForegroundJobPlanTests` (real pty job: `terminalDevice` from `e_tdev` resolves to `/dev/ttys*`) |
-| `WetoSharedTests` | `WetoShared`, `WetoCore`, `WetoSystem`, `UpdateKit*` | VM layer: `GuardVM` (pause/resume, journal episodes), `ProcessEnforcerTests` (terminal mode captured before `SIGSTOP`, restored once in front again, dropped for a background or vanished target — through a recording `TerminalModeKeeping`), `LiveTmuxReturnTests` (настоящий tmux, только руками, см. раздел 6), `SettingsStore`, `EventLogStore`, `CheckLogStoreTests`, `StoppedLedgerTests`, `GuardNotifyingTests`, `LaunchAgentController`, `Maintenance`, `StatusPresentation`, `WetoUpdateTheme`, update banner texts |
-| `WetoCLITests` | `WetoCLI`, `WetoCore`, `WetoSystem`, `WetoShared` | terminal version `weto`: `CommandParserTests` (grammar, help, parse errors), `CLICommandsTests` (every settings command against a temporary suite and directory, `vpn set` auto-detection), `SystemModeTests` (system paths under a temp root, non-root refusal hint, which commands stay open), `GuardStatusTests` (`status.json`, liveness by age and pid, `updateAvailable`), `ServiceTests` (plist text, idempotent install, `launchctl` calls), `UpdateTests` (asset names, `SHA256SUMS`, trusted hosts, refusal texts, daily check), `GuardLogTests` |
-| `WetoDesignTests` | `WetoDesign` | `DesignResources` bundle resolution, `MenuBarImageRenderer`, `WetoPauseBadgeTests` (countdown rounding), `WetoPillButtonStyleTests` (`.controlSize(.small)` is genuinely more compact than the default) |
+| `module-boundary-contract.sh` | все модули macOS и таргеты `UpdateKit` | разрешённые импорты по слоям: ядро без системы, `WetoSystem` без UI; `CryptoKit` в пакете — только в `UpdateKitSignature` (и в `WetoCLI`) |
+| `WetoCoreTests` | `WetoCore` | `AddressCheckTests` / `IPServiceListTests` (agreement rule, field path, list invariants), `JournalExport` fixture v8, policy decisions (`GuardPolicy`, `GuardPolicyLocal`), `ProcessMatcher`, `IPRange`, geo response parsing, `GuardMachineTests` (the pause/kill reducer against `shared/fixtures/guard-transitions.json`), `VPNTunnelStatusTests`, `TerminalReturnTrackerTests` (цикл возврата цели в терминал) |
+| `WetoSystemTests` | `WetoSystem`, `WetoCore` | boundary adapters: `IPCheckerTests` (parallel services, no redirects), `GeoProbe` (`HTTPFetcherPhasesTests` for DNS/connect/TLS/first-byte timing and `test_a_silent_pooled_connection_is_not_reused_by_the_next_request` — a local server that answers only on a second connection), `KeychainStore`, `FileSecretStoreTests`, `NetworkEventSource`, `NetworkSnapshotReader` (route + raised interfaces), process listing, `ProcessSignalerTests` (signal order and delivery), `TerminalLocatorTests`, `TerminalForegroundReturnerTests` (панель по терминалу, скрипты AppleScript, проверки бинарника и каталога сокетов, отказ от root), `TerminalModeKeeperTests` (raw mode captured on a real pty comes back after a shell-like change), `ForegroundJobPlanTests` (real pty job: `terminalDevice` from `e_tdev` resolves to `/dev/ttys*`) |
+| `WetoSharedTests` | `WetoShared`, `WetoCore`, `WetoSystem`, `UpdateKit*` | VM layer: `GuardVM` (pause/resume, journal episodes; also the address check: disagreement, new address, «Помехи», the ipinfo group), `IPServicesCardModelTests`, `JournalExportFixtureTests`, `MaintenanceTests` (uninstall refused without the password), `ProcessEnforcerTests` (terminal mode captured before `SIGSTOP`, restored once in front again, dropped for a background or vanished target — through a recording `TerminalModeKeeping`), `LiveTmuxReturnTests` (настоящий tmux, только руками, см. раздел 6), `SettingsStore`, `EventLogStore`, `CheckLogStoreTests`, `StoppedLedgerTests`, `GuardNotifyingTests`, `LaunchAgentController`, `Maintenance`, `StatusPresentation`, `WetoUpdateTheme`, update banner texts |
+| `WetoCLITests` | `WetoCLI`, `WetoCore`, `WetoSystem`, `WetoShared` | terminal version `weto`: `CommandParserTests` (grammar, help, parse errors), `CLICommandsTests` (every settings command against a temporary suite and directory, `vpn set` auto-detection), `SystemModeTests` (system paths under a temp root, non-root refusal hint, which commands stay open), `GuardStatusTests` (`status.json`, liveness by age and pid, `updateAvailable`), `ServiceTests` (plist text, idempotent install, `launchctl` calls), `UpdateTests` (asset names built from the version, signature + sum, trusted hosts, refusal texts, `O_EXCL|O_NOFOLLOW` temp file, daily check), `IPServiceCommandsTests` (`weto ipservice …`, secret values from stdin), `ServiceTests` (also the refusal of a system service from a directory not owned by root), `GuardLogTests` |
+| `WetoDesignTests` | `WetoDesign` | `DesignResources` bundle resolution, `MenuBarImageRenderer`, `WetoResponseBlockTests` (highlight range), `WetoPauseBadgeTests` (countdown rounding), `WetoPillButtonStyleTests` (`.controlSize(.small)` is genuinely more compact than the default) |
 
 `WetoCLI` is an executable target with its own test target (`@testable import`). `WetoHelper` and `WetoMenuBar` are executable targets with no test target: the helper's behaviour is root-only and the menu bar target is the `@main` entry point.
 
 The update mechanism is a separate SPM package and its tests are **not** run by `swift test` of the root project:
 
 ```bash
-cd macos && swift test --package-path macos/Packages/UpdateKit   # 83 tests
+cd macos && swift test --package-path macos/Packages/UpdateKit
 ```
 
 | Target | Covers |
 | --- | --- |
-| `UpdateKitCoreTests` | `UpdateFeedConfiguration`, `SemanticVersion` / `ReleaseParser`, `ReleasePackageURL`, `UpdatePolicy` (skip / reminder / clock moved back / auto-install), `UpdateProgress` (XPC triple, unknown phase), `UpdateDialogModel` |
+| `UpdateKitCoreTests` | `UpdateFeedConfiguration`, `SemanticVersion` / `ReleaseParser` (asset by exact name), `ReleasePackageURL` (first address only this repository's `releases/download/…`), `ChecksumListTests` (exact-name lookup in `SHA256SUMS`), `UpdatePolicy` (skip / reminder / clock moved back / auto-install), `UpdateProgress` (XPC triple, unknown phase), `UpdateDialogModel` |
+| `UpdateKitSignatureTests` | `ReleaseVerifierTests`, `ReleaseSignatureFixtureTests` (runs `shared/fixtures/release-signature.json`: ok / assetMissing / badSignature) |
 | `UpdateKitXPCTests` | `UpdaterService` reply mapping |
-| `UpdateKitTests` | `UpdateController` against fake fetcher / installer / store / clock, `UserDefaultsUpdateStore` |
-| `UpdateKitHelperTests` | `HelperInstallState`, `HelperUpdateFlow` (refusals, ordering, recorded failures) |
+| `UpdateKitTests` | `UpdateController` against fake fetcher / installer / store / clock, `UserDefaultsUpdateStore`, `UninstallAuthorizationTests` |
+| `UpdateKitHelperTests` | `HelperInstallState`, `HelperUpdateFlow` (refusals, ordering, recorded failures, signature before the reply, sum after the download), `ClientPinTests` (pin file, owner/mode/link checks, cdhash format), `TrustedPathTests`, `DownloadGuardTests`, `RotatingLogFileTests` (rotation, hard link), `HelperUninstallTests` (no right — nothing removed) |
 
 CI (`.github/workflows/pr-checks.yml`, workflow `CI`, runner `macos-26`, every PR — and only on
 PRs: a `pull_request` run already tests the merge of the branch into `master`, so a second run
@@ -79,10 +80,18 @@ What it asserts:
 
 - `/Library/LaunchAgents` is absent/empty in the payload — the user agent must never be packaged system-wide.
 - `Applications/Weto.app/Contents/MacOS/WetoMenuBar` exists and is executable.
-- The update daemon *is* system-scoped: `Library/PrivilegedHelperTools/com.weto.helper` + `Library/LaunchDaemons/com.weto.helper.plist` with a matching MachService; `postinstall` bootstraps it into the system domain, `preinstall` and `macos/Resources/uninstall-weto.sh` boot it out.
+- The update daemon *is* system-scoped: `Library/PrivilegedHelperTools/com.weto.helper` is in the payload, its `LaunchDaemons` plist is **not** (`postinstall` writes it, with a MachService, only when changed) and `postinstall` bootstraps it into the system domain; `macos/Resources/uninstall-weto.sh` boots it out and removes the pin right; `preinstall` leaves it loaded.
 - Residency: `NSSupportsAutomaticTermination` and `NSSupportsSuddenTermination` are `false` in the built `Info.plist`, **and** `WetoMenuBarApp.swift` calls `disableAutomaticTermination` / `disableSuddenTermination`.
 - `postinstall` resolves the console user's home via `NFSHomeDirectory`, writes into their `Library/LaunchAgents`, loads with `launchctl asuser … bootstrap`, does **not** verify startup via `pgrep`, and fails loudly when there is no GUI session.
 - `preinstall` and the uninstaller remove both the user agent and the legacy system one, each with a `bootout` before deleting the plist.
+
+`install-idempotency-contract.sh` (run against `preinstall`/`postinstall` in a sandbox with stub
+`launchctl`, `sudo`, `codesign`, `security`) also pins the helper hardening: the agent plist is
+written by the user's process (`sudo -u`), the daemon is not unloaded by `preinstall` and is
+restarted last, a failure earlier makes the `trap` bootstrap it, the cdhash pin is written root 0600
+in a 0700 directory and a non-cdhash string from `codesign` fails the install. A real installation
+with the administrator password is not replaceable by it — manual procedure in `runbooks/release.md`
+("Release signature").
 
 ### 4. Release artifact contract
 

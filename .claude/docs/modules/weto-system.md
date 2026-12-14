@@ -20,7 +20,9 @@ only legitimate mocking points in the whole test suite; nothing inside `WetoCore
 - `macos/Sources/WetoSystem/RouteProbe.swift` — `RouteProbing`, `KernelRouteProbe`, `InterfaceAddresses`
 - `macos/Sources/WetoSystem/NetworkEventSource.swift`
 - `macos/Sources/WetoSystem/SearchPaths.swift` — `PATH` логин-шелла для поиска целей по имени
-- `macos/Sources/WetoSystem/GeoProbe.swift`
+- `macos/Sources/WetoSystem/GeoProbe.swift` — the full probe (ipinfo + confirmation)
+- `macos/Sources/WetoSystem/IPChecker.swift` — `IPChecking`, `IPChecker`, `IPServiceRequest`: the
+  address check; `macos/Sources/WetoSystem/TracedFetch.swift` — `fetchTraced`
 - `macos/Sources/WetoSystem/NetworkPathReporter.swift` (also `NetworkPathReporting`)
 - `macos/Sources/WetoSystem/HTTPFetching.swift` — one `URLSession` per request, invalidated with the answer
 - `macos/Sources/WetoSystem/ProcessRegistry.swift` — also the controlling tty (`e_tdev` → `terminalDevice`)
@@ -38,7 +40,7 @@ only legitimate mocking points in the whole test suite; nothing inside `WetoCore
 - `macos/Sources/WetoSystem/TargetResolver.swift`
 - `macos/Sources/WetoSystem/KeychainStore.swift` (also `SecretStoring`, `SecretStoreError`, `TokenBox`)
 - `macos/Sources/WetoSystem/FlagImageStore.swift`
-- Tests: `macos/Tests/WetoSystemTests/{GeoProbeTests,RouteProbeTests,NetworkSnapshotReaderTests,NetworkEventSourceTests,FlagImageStoreTests,ProcessTests,KeychainStoreTests,FileSecretStoreTests,ProcessSignalerTests,TerminalLocatorTests,TerminalForegroundReturnerTests,HTTPFetcherPhasesTests,TerminalModeKeeperTests,ForegroundJobPlanTests}.swift`
+- Tests: `macos/Tests/WetoSystemTests/{GeoProbeTests,RouteProbeTests,NetworkSnapshotReaderTests,NetworkEventSourceTests,FlagImageStoreTests,ProcessTests,KeychainStoreTests,FileSecretStoreTests,ProcessSignalerTests,TerminalLocatorTests,TerminalForegroundReturnerTests,HTTPFetcherPhasesTests,IPCheckerTests,TerminalModeKeeperTests,ForegroundJobPlanTests}.swift`
 
 ## Entry points
 - `NetworkSnapshotReading.snapshot() → NetworkSnapshot` — sync, no throws; kernel route probe plus
@@ -50,9 +52,22 @@ only legitimate mocking points in the whole test suite; nothing inside `WetoCore
 - `GuardTrigger` — `.networkPath`, `.dynamicStore`, `.route`, `.wake`, `.appLaunched(bundleID:)`,
   `.appTerminated(bundleID:)`, `.tick`, `.geoSchedule`
 - `GeoProbing.probe() async → GeoProbeReport` (`GeoProbe` is an `actor`); the guard verdict is
-  `report.outcome`, the popup reads the per-service breakdown
+  `report.outcome`, the popup reads the per-service breakdown. It is the *full* probe: the guard
+  runs it only for a new address, an incomplete reading or when the address services gave no
+  agreement
+- `IPChecking.check(_ requests: [IPServiceRequest]) async → [IPServiceReading]` (`IPChecker`,
+  `WetoSystem/IPChecker.swift`) — the 5 s address check: one request per active service, in
+  parallel (a task group), answers returned in list order. `IPServiceRequest` carries the headers
+  already assembled (secret values included) — the boundary knows nothing of settings or Keychain.
+  Also used by the settings card and `weto ipservice test/add` (same checker, one request)
+- `HTTPFetching.fetchTraced(service:url:headers:)` (extension, `TracedFetch.swift`) — a request
+  with its `GeoServiceTrace` (code, time, raw body, phases; headers never); both `GeoProbe` and
+  `IPChecker` use it, so success and refusal land in the journal identically
 - `NetworkPathReporting.hasPath → Bool` — `NWPathMonitor.currentPath`, no request of its own
-- `HTTPFetching.fetch(from:headers:) async throws → HTTPResponse`; impl `URLSessionHTTPFetcher(timeout:)`.
+- `HTTPFetching.fetch(from:headers:) async throws → HTTPResponse`; impl `URLSessionHTTPFetcher(timeout:followRedirects:)`;
+  `IPChecker` passes `followRedirects: false` — the session delegate answers every
+  `willPerformHTTPRedirection` with `nil`, so a 3xx stays the answer and is read as the service's
+  refusal by its code (a secret header must not follow `Location` to a foreign host).
   The whole answer — body, status and duration — because the journal cannot tell a timeout from a
   429 from a provider stub page returning 200 by a parsed result: parsing never happens on failure.
   `HTTPFetchError` carries the response for the same reason: the body of a 429 is what explains it.
@@ -82,8 +97,10 @@ only legitimate mocking points in the whole test suite; nothing inside `WetoCore
 - libproc/sysctl calls: `proc_listallpids`, `proc_pidpath`, `proc_pidinfo`+`PROC_PIDTBSDINFO`,
   `CTL_KERN`/`KERN_PROCARGS2`
 - External APIs: `v4.api.ipinfo.io/lite/me` (Bearer token), `free.freeipapi.com`,
-  `get.geojs.io`. The ipinfo host is also the route probe's destination.
-- Keychain: service `com.weto.ipinfo`, account `token` (service injected by caller)
+  `get.geojs.io`. The ipinfo host is also the route probe's destination. Plus whatever https
+  address services the user configured (default `get.geojs.io/v1/ip.json`), asked by `IPChecker`.
+- Keychain: service `com.weto.ipinfo`, accounts `token` and `ip-service-secrets` (service
+  injected by caller; the second is one JSON record of all secret header values)
 - Filesystem: none on the geo/flag path — flags come from the app bundle (`shared/flags`)
 - Internal: `WetoCore` only (`NetworkSnapshot`, `ProcessSnapshot`, `TargetRule`, `GeoOutcome`,
   `IPAddress`, `GeoResponses`, `Constants`). No dependency on `WetoShared` — direction is one-way.
@@ -100,6 +117,8 @@ only legitimate mocking points in the whole test suite; nothing inside `WetoCore
 - `TerminalForegroundReturner` запускает `tmux` с потолком 2 с на команду или `/usr/bin/osascript`
   с потолком 30 с: запас на окно разрешения Automation при первом запуске
   (`NSAppleEventsUsageDescription` в `Weto-Info.plist`).
+- Network calls per address check (`IPChecker`, every 5 s): one request per active address
+  service and nothing else — no ipinfo, no country. Sessions are per request, as in the probe.
 - Network calls per `GeoProbe.probe()`: one ipinfo request, plus a confirmation request only when
   the address is new or the soft ceiling (60 s) has passed. When ipinfo refuses, one request to the
   geojs "who am I" endpoint instead — the address is what proves the verdict may be reused.
@@ -162,6 +181,11 @@ only legitimate mocking points in the whole test suite; nothing inside `WetoCore
   [bugs/stale-pooled-connection-under-fake-ip-tunnel](../bugs/stale-pooled-connection-under-fake-ip-tunnel.md).
 - **The IP from ipinfo is validated by `IPAddress.isValid` before it is interpolated into the
   confirmation URLs.** A string from the network must never reach a URL unchecked.
+- **The address check has its own invariants.** Only an https URL is requested (`IPService.isValidURL`
+  also in `IPChecker.ask`; a bad one is a `transport("некорректный URL")` answer), redirects are
+  not followed, headers never enter a trace, and a body is read as an address by the configured
+  field path or whole (`AddressCheck.extractAddress`; IPv6 is a refusal). A service's failure is a
+  *reading*, not an error — the agreement rule decides what silence means.
 - **A failed confirmation is not an error.** Both confirmers failing yields
   `.resolved` with `confirmedCountry == nil`; turning that into a kill decision is
   `GuardPolicy`'s job (strict fail-closed), not the probe's.

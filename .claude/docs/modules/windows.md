@@ -20,11 +20,12 @@ path-зависимости на `linux/crates/*`). Всё состояние ж
 | `weto-sys-windows` | `target_resolver.rs` | чистый `WindowsTargetResolver`: канонизация пути, `PATH` + `PATHEXT`, ярлык `.lnk` → программа, npm-шим `.cmd` → скрипт, вид по заголовку `MZ`; `settings_target_now` |
 | `weto-sys-windows` | `shortcut.rs` | разбор `.lnk` (MS-SHLLINK): блок переменных окружения, `LocalBasePath`, `RELATIVE_PATH` |
 | `weto-sys-windows` | `interfaces.rs`, `network_events.rs` | `AdapterInterfaces` (`GetAdaptersAddresses`, имя = `FriendlyName`); `IpHelperEventSource` (`Notify*Change*` → канал) |
-| `weto-sys-windows` | `secret_store.rs`, `autostart.rs` | `CredentialStore` (target `com.weto.ipinfo`); `RunKeyAutostart` (значение `Weto` в `HKCU\…\Run`) |
+| `weto-sys-windows` | `secret_store.rs`, `autostart.rs` | `CredentialStore` (target `com.weto.ipinfo` — токен; `com.weto.ip-service-secrets` — значения секретных заголовков сервисов адреса, одной записью JSON); `RunKeyAutostart` (значение `Weto` в `HKCU\…\Run`) |
 | `weto-sys-windows` | `power.rs`, `clock.rs`, `ntdll.rs` | `keep_full_speed`; `local_hms`, `utc_offset(at)` (смещение пояса на сам момент — для дат журнала), `os_version`; `Nt*`/`Rtl*` через `windows_link::link!` |
 | `weto-ffi` | `view.rs` | чистые `StatusView` / `SettingsView` / `JournalView` (camelCase JSON); `sample_status` — образец паузы для скриншотов |
 | `weto-ffi` | `command.rs` | чистый `Command` (JSON с тегом `command`) и `apply_to_settings` |
-| `weto-ffi` | `update.rs` | `SetupInstaller` (`UpdateInstalling`), `UpdateView` (баннер, окно, плитка подвала), `sample_update` |
+| `weto-ffi` | `update.rs` | `SetupInstaller` (`UpdateInstalling`; подпись релиза до загрузки, сумма до запуска), `UpdateView` (баннер, окно, плитка подвала), `sample_update` |
+| `weto-ffi` | `ip_services.rs` | чистые строки карточки «Сервисы адреса», проверка сервиса перед добавлением, правки списка; решения — в `weto_core::ip_service` и методах `Settings`, сюда приходят границы (Credential Manager, `HttpIpChecker`) параметрами |
 | `weto-ffi` | `uninstall.rs` | чистые `confirm_resumed` (6×300 мс), `check_view`, `confirmation` — тексты из `weto_core::presentation` |
 | `weto-ffi` | `app.rs` | `WindowsApp` (cfg windows) — аналог `weto-app/src/state.rs`: охрана, `Updates`, команды, журнал, удаление |
 | `weto-ffi` | `abi.rs` | `extern "C"` функции моста (cfg windows), `cdylib` + `rlib` |
@@ -41,6 +42,7 @@ self-contained, `win-x64`/`win-arm64`; `app.manifest` — `asInvoker`, PerMonito
 | `Notifications.cs` | `AppNotificationManager`; щелчок открывает попап |
 | `StatusWindow.cs` | попап у трея: без рамки и заголовка, поверх всех, не в переключателе, прячется по потере фокуса; перетаскивается за любое место, кроме кнопок, и открывается там, куда поставили; баннер обновления |
 | `SettingsWindow.cs` | окно с сегментами «Настройки» / «Журнал», карточки и подвал с плиткой обновления; «Удалить приложение…» |
+| `SettingsWindow.IpServices.cs` | карточка «Сервисы адреса» сразу после «Сеть и гео»: только рисует строки и форму из `SettingsView`, проверка и правки идут командами моста; та же раскладка и те же тексты, что на macOS и Linux |
 | `UpdateWindow.cs`, `DialogWindow.cs` | окно обновления; диалог с двумя исходами (своё окно, а не `ContentDialog`: у `--uninstall` других окон нет) |
 | `Ui/Components.cs` | компоненты дизайн-системы, `Banner`, `TileButton`, `FitToPanel` |
 | `Themes/Tokens.{Dark,Light}.xaml` | генерируются `shared/tools/gen-tokens --out-xaml-dir` — руками не править |
@@ -119,7 +121,12 @@ self-contained, `win-x64`/`win-arm64`; `app.manifest` — `asInvoker`, PerMonito
 - `setToken` получает текст поля как есть; что сохранять, решает `presentation::token_to_save` в мосте.
 - `StatusView`: `title`, `tone` (`guarded|pending|killed|disabled`), `explanation`, `probing`,
   `readout`, `permissionFailure`, `targets` (null — целей нет) с `pills[…countdown…]`, `notice*`.
-- `SettingsView`: цели, `vpnApp`, `blocked`, `allowed`, `pauseCeiling(s)`, `theme`, `tokenSet`, `autostart`.
+- `SettingsView`: цели, `vpnApp`, `blocked`, `allowed`, `pauseCeiling(s)`, `theme`, `tokenSet`, `autostart`,
+  `ipServices` (строки карточки, согласие, подсказки `hints.*` из `weto_core::ip_service`). `TickView`
+  несёт `ipServices[{id, last}]` — последний ответ каждого сервиса без сборки вида настроек. Охрана
+  Windows — тот же `GuardController`, что у Linux, с `HttpIpChecker` и секретами из Credential Manager;
+  адрес спрашивается у активных сервисов, а ipinfo — по правилам
+  [decisions/ip-address-services](../decisions/ip-address-services.md).
   Строится на открытие и правку окна: читает Credential Manager и ищет каждую цель по `PATH`.
 - `TickView` (вид `tick`): `theme` и `running[{entry, running}]` — всё, что такт спрашивает каждую
   секунду, без сборки вида настроек.
@@ -127,7 +134,13 @@ self-contained, `win-x64`/`win-arm64`; `app.manifest` — `asInvoker`, PerMonito
 - `JournalView`: строка на эпизод, не больше `VISIBLE_LIMIT`, `limitCaption`; даты — `utc_offset` на момент записи.
 - Команды охраны: `probeNow`, `addTarget`, `removeTarget`, `setVpnApp`, `clearVpnApp`, `addGeoEntry`,
   `removeGeoEntry`, `setPauseCeiling`, `setTheme`, `setToken`, `clearToken`, `setAutostart`,
-  `exportJournal`, `clearJournal`, `confirmResumed`. Обновления: `checkUpdates` (value `true` — находка
+  `exportJournal`, `clearJournal`, `confirmResumed`. Сервисы адреса: `testIpService{url, jsonField,
+  headers}` (один запрос к ещё не добавленному сервису, до пяти секунд в сети — не из потока
+  интерфейса), `addIpService{name, url, jsonField, headers}`, `removeIpService{id}`,
+  `setIpServiceEnabled{id, enabled}`; заголовок — `{name, value, secret}`, значение секретного идёт
+  только в Credential Manager. Нужны секреты или сеть — `apply_to_settings` их не исполняет
+  (`None`), исполняет приложение; переключатель правит настройки с общим отказом
+  (`LAST_ACTIVE_TEXT` для последнего активного). Обновления: `checkUpdates` (value `true` — находка
   уже есть, открыть окно; иначе начата проверка), `installUpdate`, `skipUpdate`,
   `remindLater{interval: oneHour|threeHours|sixHours}`, `dismissUpdate` (крестик — 3 ч), `setAutoInstall{enabled}`.
 - `apply_to_settings` правит `SharedSettings` так же, как окно Linux (ревизия, `edit_untracked` для
@@ -190,9 +203,16 @@ self-contained, `win-x64`/`win-arm64`; `app.manifest` — `asInvoker`, PerMonito
 Механизм общий с Linux — `weto_update::updates::Updates` (проверка по расписанию, отсрочки,
 пропуск, автоустановка, подсказки подвала); Windows подставляет `SetupInstaller`:
 - `ReleaseChecker::with_asset_suffix("-{arch}-windows-setup.exe")`, `arch` — `std::env::consts::ARCH`.
-- `install`: `is_trusted_url` (https, `ALLOWED_HOSTS`, свой суффикс) до запроса, общий
-  `weto_update::installer::download` в кэш, запуск `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
-  /CLOSEAPPLICATIONS` (`DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`). Файл остаётся в кэше.
+- `install`: `is_trusted_url` (https, `ALLOWED_HOSTS`, свой суффикс) и `names_the_asset` до запроса —
+  имя ассета строится из версии тега (`windows_setup_name`: `weto-<v>-<arch>-windows-setup.exe`),
+  а не берётся из ответа; затем `signed_checksum` (`SHA256SUMS` + `SHA256SUMS.sig` рядом с ассетом,
+  Ed25519 ключом релизов) **до** загрузки, общий `weto_update::installer::download` в кэш,
+  `verify_downloaded` (сумма файла равна подписанной; не равна — файл удаляется) **до** запуска, затем
+  `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS` (`DETACHED_PROCESS |
+  CREATE_NEW_PROCESS_GROUP`). Установщик исполняется сразу, поэтому непроверенный файл запускать нельзя.
+  Отказ — «Обновление не прошло проверку подписи: <причина>», как на всех платформах
+  ([decisions/release-signing-without-team-id](../decisions/release-signing-without-team-id.md)).
+  Файл остаётся в кэше. Ни `setup.exe`, ни `Weto.exe` не подписаны сертификатом (Authenticode).
 - **«Installed» = установщик запущен**, не «файлы заменены». `UpdateView.installed` → такт
   приложения делает штатный `Quit()` (стоящие продолжаются); установщик в `PrepareToInstall`
   зовёт старый `Weto.exe --quit` (событие `Local\com.weto.app.quit`, ждёт мьютекс до 20 с),
@@ -239,8 +259,10 @@ self-contained, `win-x64`/`win-arm64`; `app.manifest` — `asInvoker`, PerMonito
 
 ## Side effects
 - Файлы: `config.toml`, `journal.json`, `checks.json`, `stopped.json` через `weto-config`; `setup.exe` в кэше обновлений
-- External calls: гео-сервисы, GitHub Releases API и загрузка ассета
-- Registry: `HKCU\…\Run\Weto`; Credential Manager: `com.weto.ipinfo`; регистрация `AppNotificationManager`
+- External calls: сервисы адреса (https, без перенаправлений — секретный заголовок не должен уйти на чужой хост),
+  гео-сервисы, GitHub Releases API и загрузка ассета вместе с `SHA256SUMS` и `SHA256SUMS.sig`
+- Registry: `HKCU\…\Run\Weto`; Credential Manager: `com.weto.ipinfo` и `com.weto.ip-service-secrets`
+  (удаление приложения стирает обе записи); регистрация `AppNotificationManager`
 - Processes: приостановка, продолжение, завершение чужих процессов; запуск `setup.exe` / `unins000.exe`
 
 ## Invariants / assumptions
@@ -253,7 +275,8 @@ self-contained, `win-x64`/`win-arm64`; `app.manifest` — `asInvoker`, PerMonito
   снимает сегмент. npm-шим передаёт node `npm\\node_modules\…` (`%~dp0` кончается разделителем),
   и цель `claude` из npm иначе не совпадала. Живой тест — `an_npm_shim_target_matches_its_running_node_script`.
 - Обновление пускает только `https://github.com/squaretus/weto/releases/download/…` с суффиксом
-  своей архитектуры; запрос и фрагмент в адресе отвергает общий `is_trusted_url`.
+  своей архитектуры; запрос и фрагмент в адресе отвергает общий `is_trusted_url`. Без верной подписи
+  релиза (`SHA256SUMS.sig`), ассета с точным именем по версии и совпавшей суммы установщик не запускается.
 - Имя ассета `weto-<v>-<arch>-windows-setup.exe` — контракт `weto.iss` (`OutputBaseFilename`),
   `build.sh`, `release.yml` и `asset_suffix`; меняется во всех четырёх.
 - Режимы деинсталлятора не стартуют охрану и трей; `--uninstall` держит мьютекс экземпляра
