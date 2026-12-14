@@ -30,9 +30,18 @@ PIN="$PIN_DIR/client-cdhash"
 # выгружает; здесь он перезапускается в самом конце, а если скрипт упал раньше,
 # `trap` поднимает его, если он не загружен: приложение без демона обновиться
 # не может, и без него остался бы только ручной путь.
+#
+# Успехом считается только дошедший до конца скрипт (`COMPLETED`), а не `$?`: при обрыве
+# по `set -u` bash 5 отдаёт ловушке 0, и установка, не сделавшая половины, сошла бы
+# за успешную. На CI это и случилось — с переменной, к имени которой bash в C-локали
+# приклеил байт кавычки «»».
+COMPLETED=""
 helper_up_after_failure() {
     local status=$?
     trap - EXIT
+    if [ -z "$COMPLETED" ] && [ "$status" -eq 0 ]; then
+        status=1
+    fi
     if [ "$status" -ne 0 ] && [ -f "$HELPER_PLIST" ]; then
         if ! "$LAUNCHCTL" print "system/$HELPER_LABEL" >/dev/null 2>&1; then
             "$LAUNCHCTL" bootstrap system "$HELPER_PLIST" 2>/dev/null || true
@@ -60,7 +69,7 @@ fi
 # после успешного `installer`.
 CDHASH="$("$CODESIGN" -d --verbose=4 "$APP" 2>&1 | /usr/bin/awk -F= '/^CDHash=/ { print $2; exit }')"
 if ! [[ "$CDHASH" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "Не удалось получить cdhash установленного приложения $APP: «$CDHASH»" >&2
+    echo "Не удалось получить cdhash установленного приложения ${APP}: «${CDHASH}»" >&2
     exit 1
 fi
 
@@ -295,4 +304,5 @@ until "$LAUNCHCTL" bootstrap system "$HELPER_PLIST"; do
     /bin/sleep 1
 done
 
+COMPLETED=1
 exit 0

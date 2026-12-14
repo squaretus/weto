@@ -93,7 +93,7 @@ LINE="$(grep -E "  weto-cli-[0-9]+\.[0-9]+\.[0-9]+${SUFFIX//./\\.}\$" "$WORK/SHA
 EXPECTED="${LINE%%  *}"
 ASSET="${LINE#*  }"
 
-say "weto: скачиваю $ASSET…"
+say "weto: скачиваю ${ASSET}…"
 fetch "$RELEASE_URL/$ASSET" "$WORK/$ASSET" || fail "не скачать $ASSET"
 
 ACTUAL="$(sha256 "$WORK/$ASSET")"

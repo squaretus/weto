@@ -244,7 +244,7 @@ bash scripts/preinstall >/dev/null || fail "preinstall упал на обнов�
 [ -f "$AGENT_PLIST" ] \
     || fail "preinstall удалил агент автозапуска — BTM заведёт новую запись и спросит разрешение заново"
 [ "$AGENT_BEFORE" = "$(identity "$AGENT_PLIST")" ] \
-    || fail "preinstall тронул файл агента: было «$AGENT_BEFORE», стало «$(identity "$AGENT_PLIST")»"
+    || fail "preinstall тронул файл агента: было «${AGENT_BEFORE}», стало «$(identity "$AGENT_PLIST")»"
 
 # --- 3. preinstall не выгружает демон ------------------------------------------
 # Демон — тот, кто запустил установку: выгрузка в preinstall убивала его, а с ним
@@ -263,9 +263,9 @@ AGENT_AFTER="$(identity "$AGENT_PLIST")"
 DAEMON_AFTER="$(identity "$DAEMON_PLIST")"
 
 [ "$AGENT_BEFORE" = "$AGENT_AFTER" ] \
-    || fail "агент пересоздан при обновлении: было «$AGENT_BEFORE», стало «$AGENT_AFTER»"
+    || fail "агент пересоздан при обновлении: было «${AGENT_BEFORE}», стало «${AGENT_AFTER}»"
 [ "$DAEMON_BEFORE" = "$DAEMON_AFTER" ] \
-    || fail "LaunchDaemon пересоздан при обновлении: было «$DAEMON_BEFORE», стало «$DAEMON_AFTER»"
+    || fail "LaunchDaemon пересоздан при обновлении: было «${DAEMON_BEFORE}», стало «${DAEMON_AFTER}»"
 [ ! -s "$WETO_SUDO_LOG" ] \
     || fail "на обновлении агент не менялся, а postinstall всё равно писал от имени пользователя: $(cat "$WETO_SUDO_LOG")"
 
