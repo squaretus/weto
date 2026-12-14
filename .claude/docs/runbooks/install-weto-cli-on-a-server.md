@@ -1,6 +1,6 @@
 # Install the terminal version (`weto`) on a server
 
-Put the terminal version on a headless machine (Linux x86_64/aarch64 or macOS arm64), configure
+Put the terminal version on a headless machine (Linux x86_64/aarch64 or macOS arm64/x86_64 — Apple Silicon and Intel), configure
 it by commands and run it as a whole-machine service.
 
 ## Steps
@@ -12,7 +12,7 @@ it by commands and run it as a whole-machine service.
    # or: wget -qO- https://github.com/squaretus/weto/releases/latest/download/install.sh | sudo bash
    ```
    The script (`shared/cli/install.sh`) refuses without root, picks
-   `weto-cli-<v>-<linux|macos>-<x86_64|aarch64|arm64>.tar.gz` by reading the release's
+   `weto-cli-<v>-<linux|macos>-<x86_64|aarch64|arm64>.tar.gz` (macOS: `arm64` or `x86_64` by `uname -m`) by reading the release's
    `SHA256SUMS` (the "latest" URL does not know the version, the sums file does), verifies the
    sha256, installs `/usr/local/bin/weto` atomically (`.weto.new` + `mv`) and runs
    `weto service install`. Re-running it is a reinstall over the old one.
@@ -36,7 +36,7 @@ it by commands and run it as a whole-machine service.
      (static musl, one file `weto`); dev build: `linux/scripts/dev.sh cargo build --release -p weto-cli`
      → `linux/target/release/weto-cli` (glibc, rename to `weto` when copying).
    - macOS: `macos/scripts/make-cli.sh release <X.Y.Z>` → `macos/.build/cli/weto` (ad-hoc signed)
-     and `macos/.build/release_build/cli/weto-cli-<X.Y.Z>-macos-arm64.tar.gz`.
+     and `macos/.build/release_build/cli/weto-cli-<X.Y.Z>-macos-<arm64|x86_64>.tar.gz` (the host's architecture).
 2. Copy to a stable place: `sudo install -m 0755 weto /usr/local/bin/weto`. Never install the
    service from `target/` or `.build/` — `service install` warns, the next build breaks it.
 3. Optional dry run: `sudo weto run` (log to stdout, Ctrl-C = orderly exit, paused targets resumed).

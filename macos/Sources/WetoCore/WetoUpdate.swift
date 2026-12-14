@@ -5,13 +5,27 @@ import UpdateKitCore
 /// Пакет `UpdateKit` не знает об этих значениях ничего — они приходят сюда.
 public enum WetoUpdate {
 
+    /// Имя пакета в релизе. У Apple Silicon оно прежнее, `Weto-{version}.pkg`: уже выпущенные
+    /// версии берут из релиза первый ассет с суффиксом `.pkg`, а GitHub отдаёт ассеты по имени —
+    /// этот пакет обязан оставаться первым. Intel-пакет называется `Weto-Intel-…`: так он
+    /// сортируется после при любом порядке (побайтово, без учёта регистра, в локали,
+    /// игнорирующей пунктуацию), тогда как `Weto-{version}-x86_64.pkg` встал бы раньше
+    /// (`-` меньше `.`) и старые клиенты скачали бы Intel-пакет.
+    public static func assetNameTemplate(for architecture: MacArchitecture) -> String {
+        switch architecture {
+        case .arm64: return "Weto-{version}.pkg"
+        case .x86_64: return "Weto-Intel-{version}.pkg"
+        }
+    }
+
     public static let configuration = UpdateFeedConfiguration(
         owner: "squaretus",
         repository: "weto",
         appDisplayName: "Weto",
         assetSuffix: ".pkg",
-        // Имя строится из версии тега: ровно так же его называет релизный workflow.
-        assetNameTemplate: "Weto-{version}.pkg",
+        // Имя строится из версии тега и архитектуры сборки: ровно так же его называет
+        // релизный workflow.
+        assetNameTemplate: assetNameTemplate(for: .current),
         // Открытый ключ подписи релизов (Ed25519, base64 сырых 32 байт). Должен совпадать
         // с `shared/release/signing-public-key.txt` — это проверяет тест.
         releaseSigningPublicKey: "XMZJPDhC8V8d2h8aSPuLwUYRDpi5Ij8MozlT3hszEmg=",

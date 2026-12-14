@@ -240,7 +240,7 @@ Module doc: `modules/update-kit.md`.
    let root install on no basis. Then `ReleaseChecker` runs the daemon's own query and
    `verifyRelease` fetches `SHA256SUMS` and `SHA256SUMS.sig` of the same release
    (`ReleaseAssetFetcher`), checks the Ed25519 signature with the key from the configuration and
-   takes the sum of the asset named from the tag's version (`Weto-<v>.pkg`). Only a verified
+   takes the sum of the asset named from the tag's version and the build's architecture (`Weto-<v>.pkg` / `Weto-Intel-<v>.pkg`). Only a verified
    release gets `nil` (= started) as the reply; a refusal ends in «Обновление не прошло проверку
    подписи: …». Then `PackageDownloader` downloads: the first URL must be this repository's
    `github.com/…/releases/download/…` (`ReleasePackageURL.isTrusted`, redirects only to the

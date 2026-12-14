@@ -35,7 +35,8 @@ directories `weto-cli`, asset prefix `weto-cli-`.
     `untrustedComponent(executable:owner:top:)` + `untrustedBinaryText` (see the system-service rule)
   - `Boundaries.swift` — `WetoAppProcessDetector`, `GuardProcessSignaling`, `ServiceControlling`
   - `macos/scripts/make-cli.sh [debug|release] [version]` → `macos/.build/cli/weto`; with a
-    version also `macos/.build/release_build/cli/weto-cli-<v>-macos-arm64.tar.gz`
+    version also `macos/.build/release_build/cli/weto-cli-<v>-macos-<arm64|x86_64>.tar.gz`
+    (architecture of the build host; `make-cli.sh` rejects a binary of any other)
 - Linux (crate `weto-cli`; deps `weto-core`, `weto-config`, `weto-sys`, `weto-guard`, `weto-update`,
   `ureq` (rustls), `flate2`, `tar`, `libc`, `serde(_json)`, `ring` only for tests — signature and sums
   come from `weto_update::signature` — no gtk4, ksni, zbus, tokio):
@@ -169,7 +170,7 @@ directories `weto-cli`, asset prefix `weto-cli-`.
 - **`status.json` (`version: 1`) is a shared format.** Absent values are `null`, not omitted;
   `updateAvailable` is a version string or `null`, decoded leniently from older files.
 - **Update trust chain:** asset name built from the tag's version (`weto-cli-<v>-linux-<arch>.tar.gz`,
-  `weto-cli-<v>-macos-arm64.tar.gz`), https on this repository's release URLs (GitHub delivery hosts
+  `weto-cli-<v>-macos-<arm64|x86_64>.tar.gz`, the macOS name takes `MacArchitecture.current` — an Intel copy updates from the Intel archive), https on this repository's release URLs (GitHub delivery hosts
   only as redirect targets), `SHA256SUMS` + `SHA256SUMS.sig` of the same release, the Ed25519
   signature checked with the release key **before the archive is downloaded**, sha256 of the archive
   equal to the signed line; archive must hold exactly one non-empty file `weto`. Any refusal

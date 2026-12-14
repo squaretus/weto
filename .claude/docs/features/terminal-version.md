@@ -36,7 +36,7 @@ app. New shell, same backend. New for the terminal version only: the VPN can be 
   non-root beside a system install; `update check|install` against GitHub Releases with
   `SHA256SUMS`; daily release check in `run` → `updateAvailable` in `status.json` v1; `version`.
 - Added (delivery): CLI archives `weto-cli-<v>-linux-<arch>.tar.gz` (static musl) and
-  `weto-cli-<v>-macos-arm64.tar.gz`, `SHA256SUMS` and `install.sh` as release assets; one-command
+  `weto-cli-<v>-macos-<arm64|x86_64>.tar.gz`, `SHA256SUMS` and `install.sh` as release assets; one-command
   installer; installer contract in CI.
 - Modified: `decideLocal` checks app then tunnel, each only if chosen; reassessment without a probe
   for any local evidence; "country hidden" and `StatusPresentation.knownReading` use `isLocal`;

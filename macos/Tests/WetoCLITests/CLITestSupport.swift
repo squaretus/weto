@@ -148,7 +148,7 @@ final class FakeReleaseServer: HTTPFetching, @unchecked Sendable {
         version: String, archive: Data?, sums: String?, signature: Signature = .valid,
         assetHost: String = "github.com"
     ) {
-        let name = "weto-cli-\(version)-macos-arm64.tar.gz"
+        let name = CLIUpdate.assetName(version: version)
         var assets: [[String: String]] = []
         let base = "https://\(assetHost)/squaretus/weto/releases/download/v\(version)"
         if let archive {

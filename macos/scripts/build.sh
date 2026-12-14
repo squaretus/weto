@@ -7,6 +7,20 @@ cd "$PROJECT_DIR"
 VERSION="${1:-0.1.0}"
 PKG_ID="com.weto.pkg"
 OUT=".build/release_build"
+HOST_ARCH="$(uname -m)"
+
+# Имя пакета по архитектуре. Apple Silicon — прежнее: уже выпущенные версии берут из релиза
+# первый ассет с суффиксом `.pkg`, а GitHub отдаёт ассеты по имени. Intel-пакет
+# `Weto-Intel-…` сортируется после него при любом порядке, `Weto-<версия>-x86_64.pkg` встал
+# бы раньше (`-` меньше `.`). Те же имена — в `WetoUpdate.assetNameTemplate(for:)`.
+case "$HOST_ARCH" in
+    arm64) PKG_NAME="Weto-$VERSION.pkg" ;;
+    x86_64) PKG_NAME="Weto-Intel-$VERSION.pkg" ;;
+    *)
+        echo "✗ неподдерживаемая архитектура macOS: $HOST_ARCH" >&2
+        exit 1
+        ;;
+esac
 
 echo "=== weto $VERSION — сборка ==="
 
@@ -158,7 +172,7 @@ cat > "$OUT/_distribution.xml" << DIST
     <title>Weto</title>
     <welcome file="welcome.html"/>
     <conclusion file="conclusion.html"/>
-    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+    <options customize="never" require-scripts="false" hostArchitectures="$HOST_ARCH"/>
     <volume-check>
         <allowed-os-versions><os-version min="26.0"/></allowed-os-versions>
     </volume-check>
@@ -176,9 +190,9 @@ cp Resources/welcome.html Resources/conclusion.html "$OUT/_pkg-resources/"
 productbuild --distribution "$OUT/_distribution.xml" \
              --resources "$OUT/_pkg-resources" \
              --package-path "$OUT/" \
-             "$OUT/Weto-$VERSION.pkg"
+             "$OUT/$PKG_NAME"
 
 rm -rf "$OUT/_app" "$OUT/_pkg-root" "$OUT/_pkg-scripts" "$OUT/_pkg-resources" \
        "$OUT/_distribution.xml" "$OUT/_component.pkg" "$OUT/_component.plist"
 
-echo "✓ Готово: $OUT/Weto-$VERSION.pkg"
+echo "✓ Готово: $OUT/$PKG_NAME"

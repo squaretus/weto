@@ -28,7 +28,8 @@ final class WetoUpdateConfigurationTests: XCTestCase {
     }
 
     func test_package_name_is_built_from_the_tag_version() {
-        XCTAssertEqual(WetoUpdate.configuration.assetName(forVersion: "1.4.0"), "Weto-1.4.0.pkg")
+        let expected = MacArchitecture.current == .arm64 ? "Weto-1.4.0.pkg" : "Weto-Intel-1.4.0.pkg"
+        XCTAssertEqual(WetoUpdate.configuration.assetName(forVersion: "1.4.0"), expected)
     }
 
     /// Закрепление cdhash лежит там же, где и рабочий каталог демона: каталог под root

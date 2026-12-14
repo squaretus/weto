@@ -15,8 +15,9 @@ enum CLIUpdate {
     static let latestReleaseURL = URL(string: WetoUpdate.configuration.latestReleaseURL)!
 
     /// Ассет по точному имени: общая строка с установочным скриптом и релизным workflow.
-    static func assetName(version: String) -> String {
-        "weto-cli-\(version)-macos-arm64.tar.gz"
+    /// Архитектура — своей сборки: Intel-копия обновляется Intel-архивом, и наоборот.
+    static func assetName(version: String, architecture: MacArchitecture = .current) -> String {
+        "weto-cli-\(version)-macos-\(architecture.rawValue).tar.gz"
     }
 
     /// Имя единственного файла в архиве.
