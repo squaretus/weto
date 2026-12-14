@@ -82,6 +82,59 @@ private actor StubGeoProbe: GeoProbing {
     func calls() -> Int { callCount }
 }
 
+/// Сервисы адреса: тест задаёт, что они ответят, и считает обращения.
+/// По умолчанию все активные называют адрес, который называет и `geoOutcome()`.
+private final class StubIPChecker: IPChecking, @unchecked Sendable {
+
+    enum Mode {
+        /// Все активные сервисы называют один адрес.
+        case address(String)
+        /// Имя сервиса → адрес или `nil` — промолчал.
+        case byName([String: String?])
+        case silent
+    }
+
+    private let lock = NSLock()
+    private var current: Mode
+    private var count = 0
+
+    init(_ mode: Mode = .address("203.0.113.28")) { current = mode }
+
+    var mode: Mode {
+        get { lock.lock(); defer { lock.unlock() }; return current }
+        set { lock.lock(); current = newValue; lock.unlock() }
+    }
+
+    var calls: Int { lock.lock(); defer { lock.unlock() }; return count }
+
+    private func countCall() -> Mode {
+        lock.lock(); defer { lock.unlock() }
+        count += 1
+        return current
+    }
+
+    func check(_ requests: [IPServiceRequest]) async -> [IPServiceReading] {
+        let mode = countCall()
+        return requests.map { request in
+            let address: String?
+            switch mode {
+            case .address(let value): address = value
+            case .byName(let table): address = table[request.name] ?? nil
+            case .silent: address = nil
+            }
+            let answer: IPServiceAnswer = address.map { .address($0) } ?? .failure(.transport("таймаут запроса"))
+            return IPServiceReading(
+                id: request.id, name: request.name, answer: answer,
+                trace: GeoServiceTrace(
+                    service: request.name, url: request.url, httpStatus: address == nil ? nil : 200,
+                    durationMilliseconds: 12, body: address.map { #"{"ip":"\#($0)"}"# },
+                    failure: address == nil ? "таймаут запроса" : nil
+                )
+            )
+        }
+    }
+}
+
 /// Проба, которую тест держит на паузе: позволяет наблюдать состояние охраны
 /// именно в окне ожидания гео-вердикта и решать, какая из проб вернёт результат.
 private actor DelayedGeoProbe: GeoProbing {
@@ -431,6 +484,7 @@ final class GuardVMTests: XCTestCase {
         let log: EventLogStore
         let network: StubSnapshotReader
         let resolver: StubResolver
+        let checker: StubIPChecker
     }
 
     private func makeHarness(
@@ -439,6 +493,7 @@ final class GuardVMTests: XCTestCase {
         enabled: Bool = true,
         processes: [ProcessSnapshot]? = nil,
         executables: [String] = [],
+        checker: StubIPChecker = StubIPChecker(),
         now: @escaping () -> Date = Date.init
     ) -> Harness {
         let settings = SettingsStore(defaults: defaults, secrets: InMemorySecretStore())
@@ -466,6 +521,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: log,
             snapshotReader: network,
             geoProbe: probe,
+            ipChecker: checker,
             locator: StubLocator(
                 bundlePaths: [targetBundleID: targetPath, vpnAppID: vpnAppPath],
                 processes: processes ?? defaultProcesses
@@ -481,7 +537,7 @@ final class GuardVMTests: XCTestCase {
 
         return Harness(vm: vm, signaler: signaler, probe: probe, notifier: notifier,
                        events: events, settings: settings, log: log, network: network,
-                       resolver: resolver)
+                       resolver: resolver, checker: checker)
     }
 
     private struct DelayedHarness {
@@ -492,10 +548,12 @@ final class GuardVMTests: XCTestCase {
         let settings: SettingsStore
         let log: EventLogStore
         let network: StubSnapshotReader
+        let checker: StubIPChecker
     }
 
     private func makeDelayedHarness(
         snapshot: NetworkSnapshot,
+        checker: StubIPChecker = StubIPChecker(),
         checkLog: CheckLogStore = CheckLogStore(storage: InMemoryCheckLog()),
         now: @escaping () -> Date = Date.init,
         processes: [ProcessSnapshot]? = nil,
@@ -525,6 +583,7 @@ final class GuardVMTests: XCTestCase {
             checkLog: checkLog,
             snapshotReader: network,
             geoProbe: probe,
+            ipChecker: checker,
             locator: locator ?? StubLocator(
                 bundlePaths: [targetBundleID: targetPath, vpnAppID: vpnAppPath],
                 processes: processes ?? defaultProcesses
@@ -547,7 +606,7 @@ final class GuardVMTests: XCTestCase {
 
         return DelayedHarness(
             vm: vm, signaler: signaler, probe: probe, notifier: notifier,
-            settings: settings, log: log, network: network
+            settings: settings, log: log, network: network, checker: checker
         )
     }
 
@@ -576,6 +635,8 @@ final class GuardVMTests: XCTestCase {
         after startedProbes: Int,
         answering outcome: GeoOutcome = .unavailable("таймаут запроса")
     ) async -> Int {
+        // Сервисы адреса молчат: проба ipinfo идёт каждый раз, а не только на новый адрес.
+        h.checker.mode = .silent
         h.vm.handle(.geoSchedule)
         await h.probe.waitUntilStarted(atLeast: startedProbes + 1)
         await h.probe.resumeFirst(with: outcome)
@@ -967,18 +1028,21 @@ final class GuardVMTests: XCTestCase {
         XCTAssertEqual(h.vm.phase.title, "На страже")
     }
 
-    /// А расписание гео — ходит: страна выхода может смениться и на неизменном пути.
-    func test_geo_schedule_asks_the_services_again() async {
+    /// А расписание гео — ходит к сервисам адреса: выход может смениться и на неизменном пути.
+    /// ipinfo при этом молчит, пока адрес тот же.
+    func test_geo_schedule_asks_the_address_services_again() async {
         let h = makeHarness(snapshot: healthySnapshot(), geo: geoOutcome())
         h.vm.handle(.networkPath)
         await h.vm.awaitPendingProbe()
         let callsAfterVerdict = await h.probe.calls()
+        let checksAfterVerdict = h.checker.calls
 
         h.vm.handle(.geoSchedule)
         await h.vm.awaitPendingProbe()
 
+        XCTAssertEqual(h.checker.calls, checksAfterVerdict + 1)
         let callsAfterSchedule = await h.probe.calls()
-        XCTAssertEqual(callsAfterSchedule, callsAfterVerdict + 1)
+        XCTAssertEqual(callsAfterSchedule, callsAfterVerdict, "адрес прежний — ipinfo не спрашивается")
     }
 
     /// Таймаут ipinfo равен периоду расписания, поэтому пробы обязаны не накладываться.
@@ -1104,17 +1168,11 @@ final class GuardVMTests: XCTestCase {
         XCTAssertEqual(h.vm.phase.title, "На страже")
         let batchesAfterVerdict = h.signaler.batches.count
 
+        // Сервисы адреса молчат, ipinfo называет прежний адрес.
+        h.checker.mode = .silent
         h.vm.recheckNow()
         await h.probe.waitUntilStarted(atLeast: 2)
-        await h.probe.resumeFirst(with: .degraded(
-            previous: GeoReading(
-                ip: "203.0.113.28",
-                primaryCountry: "KZ",
-                confirmedCountry: "KZ",
-                confirmSource: .freeipapi
-            ),
-            detail: "HTTP 429"
-        ))
+        await h.probe.resumeFirst(with: geoOutcome())
         await h.vm.awaitPendingProbe()
 
         XCTAssertEqual(h.vm.phase.title, "На страже", "адрес тот же — перепроверять нечего")
@@ -1137,17 +1195,11 @@ final class GuardVMTests: XCTestCase {
         await h.probe.resumeFirst(with: geoOutcome())
         await h.vm.awaitPendingProbe()
 
+        // Сервисы адреса назвали новый адрес, а ipinfo молчит.
+        h.checker.mode = .address("198.51.100.231")
         h.vm.recheckNow()
         await h.probe.waitUntilStarted(atLeast: 2)
-        await h.probe.resumeFirst(with: .degraded(
-            previous: GeoReading(
-                ip: "198.51.100.231",
-                primaryCountry: "KZ",
-                confirmedCountry: "KZ",
-                confirmSource: .freeipapi
-            ),
-            detail: "HTTP 429"
-        ))
+        await h.probe.resumeFirst(with: .unavailable("HTTP 429"))
         await h.vm.awaitPendingProbe()
 
         XCTAssertEqual(
@@ -1174,6 +1226,7 @@ final class GuardVMTests: XCTestCase {
         let batchesAfterVerdict = h.signaler.batches.count
         XCTAssertEqual(h.vm.phase.title, "На страже")
 
+        h.checker.mode = .silent
         h.vm.handle(.geoSchedule)
         await h.probe.waitUntilStarted(atLeast: 2)
         await h.probe.resumeFirst(with: .unavailable("таймаут запроса"))
@@ -1225,7 +1278,13 @@ final class GuardVMTests: XCTestCase {
         XCTAssertEqual(h.vm.phase.title, "На страже")
 
         // Подтверждения нет — непроверенность, и первый же такой ответ ставит цели.
-        let started = await pauseWithABadResult(h, after: 1, answering: geoOutcome(confirmed: nil))
+        // Сервисы адреса молчат, ipinfo назвал новый адрес, и страну подтвердить некому.
+        h.checker.mode = .silent
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        await h.probe.resumeFirst(with: reading(ip: "198.51.100.7", confirmed: nil))
+        await h.vm.awaitPendingProbe()
+        let started = 2
 
         XCTAssertEqual(h.vm.phase.title, "Выход не подтверждён")
         XCTAssertEqual(
@@ -1241,6 +1300,7 @@ final class GuardVMTests: XCTestCase {
         XCTAssertEqual(h.vm.phase.title, "На страже")
         let eventsAfterFirstEpisode = h.log.events.count
 
+        h.checker.mode = .silent
         h.network.snapshotValue = directSnapshot()
         h.vm.handle(.networkPath)
         XCTAssertEqual(h.vm.phase.title, "Проверяю выход")
@@ -1277,17 +1337,10 @@ final class GuardVMTests: XCTestCase {
         await h.vm.awaitPendingProbe()
         XCTAssertEqual(h.vm.statusColor, .green)
 
+        h.checker.mode = .silent
         h.vm.recheckNow()
         await h.probe.waitUntilStarted(atLeast: 2)
-        await h.probe.resumeFirst(with: .degraded(
-            previous: GeoReading(
-                ip: "203.0.113.28",
-                primaryCountry: "KZ",
-                confirmedCountry: "KZ",
-                confirmSource: .freeipapi
-            ),
-            detail: "HTTP 429"
-        ))
+        await h.probe.resumeFirst(with: geoOutcome())
         await h.vm.awaitPendingProbe()
 
         XCTAssertEqual(h.vm.phase.title, "На страже")
@@ -1311,25 +1364,18 @@ final class GuardVMTests: XCTestCase {
         h.network.snapshotValue = NetworkSnapshot(
             outgoing: OutgoingRoute(interface: "utun9", address: "198.18.0.1")
         )
+        h.checker.mode = .silent
         h.vm.handle(.networkPath)
         XCTAssertEqual(h.signaler.batches.last?.signal, .stop, "цели встали на смене пути")
 
         await h.probe.waitUntilStarted(atLeast: 2)
-        await h.probe.resumeFirst(with: .degraded(
-            previous: GeoReading(
-                ip: "203.0.113.28",
-                primaryCountry: "KZ",
-                confirmedCountry: "KZ",
-                confirmSource: .freeipapi
-            ),
-            detail: "HTTP 429"
-        ))
+        await h.probe.resumeFirst(with: geoOutcome())
         await h.vm.awaitPendingProbe()
 
         XCTAssertEqual(h.vm.phase, .interference(
             GeoReading(ip: "203.0.113.28", primaryCountry: "KZ", confirmedCountry: "KZ",
                        confirmSource: .freeipapi),
-            reason: .geoUnavailable("HTTP 429")
+            reason: .geoUnavailable("сервисы адреса не ответили")
         ))
         XCTAssertEqual(h.signaler.batches.last?.signal, .resume)
 
@@ -1380,6 +1426,7 @@ final class GuardVMTests: XCTestCase {
         XCTAssertEqual(h.vm.phase.title, "На страже")
 
         // Вердикт остался про прежний выход, а проба по новому не ответила ничем.
+        h.checker.mode = .silent
         h.network.snapshotValue = directSnapshot()
         h.vm.handle(.networkPath)
         await h.probe.waitUntilStarted(atLeast: 2)
@@ -1474,6 +1521,7 @@ final class GuardVMTests: XCTestCase {
         XCTAssertEqual(h.vm.phase.title, "На страже")
         let signalsBefore = h.signaler.batches.count
 
+        h.checker.mode = .silent
         h.network.snapshotValue = directSnapshot()
         h.vm.handle(.networkPath)
         let newest = { h.log.events.filter { $0.episodeID == h.log.events.first?.episodeID } }
@@ -1549,13 +1597,15 @@ final class GuardVMTests: XCTestCase {
         await h.vm.awaitPendingProbe()
         XCTAssertEqual(h.vm.phase.title, "На страже")
 
+        // На новом пути сервисы адреса называют другой адрес: ipinfo спрашивается.
+        h.checker.mode = .address("198.51.100.7")
         h.network.snapshotValue = directSnapshot()
         h.vm.handle(.networkPath)
         XCTAssertEqual(h.vm.phase.pausedReason, .exitNotVerified(.networkChanged), "fail-closed объявлен")
         XCTAssertNotNil(h.log.events.first?.diagnostics?.staleness, "эпизод смены пути несёт разбор")
 
         await h.probe.waitUntilStarted(atLeast: 2)
-        await h.probe.resumeFirst(with: geoOutcome())
+        await h.probe.resumeFirst(with: reading(ip: "198.51.100.7"))
         await h.vm.awaitPendingProbe()
         XCTAssertEqual(h.vm.phase.title, "На страже", "вердикт на новом пути состоялся")
         let episodeOfThePathChange = h.log.events.first?.episodeID
@@ -1639,6 +1689,8 @@ final class GuardVMTests: XCTestCase {
         await h.vm.awaitPendingProbe()
         XCTAssertEqual(h.vm.phase.title, "На страже")
 
+        // Адрес тот же — ipinfo не спрашивается, поэтому плохой ответ пробе даёт новый адрес.
+        h.checker.mode = .address("198.51.100.7")
         await pauseWithABadResult(h, after: 2)
 
         XCTAssertEqual(h.log.events.count, 4, "второй эпизод — свои записи")
@@ -1674,6 +1726,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: EventLogStore(storage: InMemoryEventLog()),
             snapshotReader: StubSnapshotReader(snapshotValue: healthySnapshot()),
             geoProbe: StubGeoProbe(geoOutcome()),
+            ipChecker: StubIPChecker(),
             locator: locator,
             resolver: StubResolver(mapping: resolverMapping),
             signaler: SpySignaler(),
@@ -1743,6 +1796,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: EventLogStore(storage: InMemoryEventLog()),
             snapshotReader: StubSnapshotReader(snapshotValue: healthySnapshot()),
             geoProbe: StubGeoProbe(geoOutcome()),
+            ipChecker: StubIPChecker(),
             locator: StubLocator(bundlePaths: [targetBundleID: targetPath], processes: processes),
             resolver: StubResolver(mapping: [targetBundleID: targetPath, vpnAppID: vpnAppPath]),
             signaler: SpySignaler(),
@@ -1842,6 +1896,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: log,
             snapshotReader: StubSnapshotReader(snapshotValue: healthySnapshot()),
             geoProbe: StubGeoProbe(geoOutcome()),
+            ipChecker: StubIPChecker(),
             locator: locator,
             resolver: StubResolver(mapping: [targetBundleID: targetPath, vpnAppID: vpnAppPath]),
             signaler: signaler,
@@ -1886,6 +1941,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: EventLogStore(storage: InMemoryEventLog()),
             snapshotReader: StubSnapshotReader(snapshotValue: healthySnapshot()),
             geoProbe: StubGeoProbe(geoOutcome()),
+            ipChecker: StubIPChecker(),
             locator: locator,
             resolver: StubResolver(mapping: [targetBundleID: targetPath, vpnAppID: vpnAppPath]),
             signaler: SpySignaler(),
@@ -1940,6 +1996,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: EventLogStore(storage: InMemoryEventLog()),
             snapshotReader: StubSnapshotReader(snapshotValue: healthySnapshot()),
             geoProbe: probe,
+            ipChecker: StubIPChecker(),
             locator: locator,
             resolver: StubResolver(mapping: [
                 targetBundleID: targetPath,
@@ -1987,6 +2044,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: EventLogStore(storage: InMemoryEventLog()),
             snapshotReader: StubSnapshotReader(snapshotValue: healthySnapshot()),
             geoProbe: StubGeoProbe(geoOutcome()),
+            ipChecker: StubIPChecker(),
             locator: locator,
             resolver: StubResolver(mapping: [
                 targetBundleID: targetPath,
@@ -2030,6 +2088,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: EventLogStore(storage: InMemoryEventLog()),
             snapshotReader: StubSnapshotReader(snapshotValue: healthySnapshot()),
             geoProbe: StubGeoProbe(geoOutcome()),
+            ipChecker: StubIPChecker(),
             locator: ProcessRegistry(),
             resolver: TargetResolver(),
             signaler: SpySignaler(),
@@ -2188,6 +2247,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: log,
             snapshotReader: StubSnapshotReader(snapshotValue: healthySnapshot()),
             geoProbe: StubGeoProbe(.unavailable("таймаут запроса")),
+            ipChecker: StubIPChecker(),
             locator: locator,
             resolver: StubResolver(mapping: [targetBundleID: targetPath, vpnAppID: vpnAppPath]),
             signaler: SpySignaler(),
@@ -2245,6 +2305,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: log,
             snapshotReader: StubSnapshotReader(snapshotValue: healthySnapshot()),
             geoProbe: probe,
+            ipChecker: StubIPChecker(),
             locator: locator,
             resolver: StubResolver(mapping: [targetBundleID: targetPath, vpnAppID: vpnAppPath]),
             signaler: SpySignaler(),
@@ -2299,6 +2360,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: log,
             snapshotReader: StubSnapshotReader(snapshotValue: healthySnapshot()),
             geoProbe: StubGeoProbe(geoOutcome()),
+            ipChecker: StubIPChecker(),
             locator: locator,
             resolver: StubResolver(mapping: [targetBundleID: targetPath, vpnAppID: vpnAppPath]),
             signaler: signaler,
@@ -2432,6 +2494,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: log,
             snapshotReader: StubSnapshotReader(snapshotValue: healthySnapshot()),
             geoProbe: StubGeoProbe(geoOutcome()),
+            ipChecker: StubIPChecker(),
             locator: locator,
             resolver: StubResolver(mapping: [targetBundleID: targetPath, vpnAppID: vpnAppPath]),
             signaler: SpySignaler(),
@@ -2492,13 +2555,12 @@ final class GuardVMTests: XCTestCase {
 
         // Число запросов не закрепляем: при выключенном VPN показания обновляются
         // и сами. Важно, что нажатие добавляет свой.
-        let before = await h.probe.calls()
+        let before = h.checker.calls
 
         h.vm.recheckNow()
         await h.vm.awaitPendingProbe()
 
-        let calls = await h.probe.calls()
-        XCTAssertEqual(calls, before + 1, "кнопка обязана сходить в сеть и при выключенном VPN")
+        XCTAssertEqual(h.checker.calls, before + 1, "кнопка обязана сходить в сеть и при выключенном VPN")
         XCTAssertEqual(h.vm.lastReport?.ipinfo, .answered("KZ"))
         XCTAssertEqual(h.vm.phase, .danger(.vpnAppNotRunning), "вердикт охраны кнопка не смягчает")
     }
@@ -2545,7 +2607,8 @@ final class GuardVMTests: XCTestCase {
     /// на старте неизвестно ничего, — и хороший вердикт их возвращает: SIGCONT,
     /// а в журнале эпизод с исходом.
     func test_episode_1803_cold_start_pauses_until_the_verdict_resumes() async {
-        let harness = makeDelayedHarness(snapshot: utun5Snapshot())
+        // Сервисы адреса и ipinfo называют один адрес: иначе это уже расхождение.
+        let harness = makeDelayedHarness(snapshot: utun5Snapshot(), checker: StubIPChecker(.address("203.0.113.177")))
         harness.vm.start()
 
         XCTAssertEqual(harness.vm.phase.title, "Проверяю выход")
@@ -2568,7 +2631,8 @@ final class GuardVMTests: XCTestCase {
     /// Тот же холодный старт, но проба ответила «не доказано»: вот здесь цели встают,
     /// и следующий хороший ответ их возвращает — SIGCONT, потомок раньше родителя.
     func test_a_bad_result_on_a_cold_start_pauses_and_the_next_good_one_resumes() async {
-        let harness = makeDelayedHarness(snapshot: utun5Snapshot())
+        // Сервисы адреса и ipinfo называют один адрес: иначе это уже расхождение.
+        let harness = makeDelayedHarness(snapshot: utun5Snapshot(), checker: StubIPChecker(.address("203.0.113.177")))
         harness.vm.start()
 
         await harness.probe.waitUntilStarted()
@@ -2627,6 +2691,7 @@ final class GuardVMTests: XCTestCase {
 
         func failProbe(_ ordinal: Int) async {
             clock.advance(by: 5)
+            harness.checker.mode = .silent
             harness.vm.handle(.geoSchedule)
             await harness.probe.waitUntilStarted(atLeast: ordinal)
             await harness.probe.resumeFirst(with: .unavailable("таймаут запроса"))
@@ -2690,6 +2755,7 @@ final class GuardVMTests: XCTestCase {
         await harness.vm.awaitPendingProbe()
 
         clock.advance(by: 5)
+        harness.checker.mode = .silent
         harness.vm.handle(.geoSchedule)
         await harness.probe.waitUntilStarted(atLeast: 2)
         await harness.probe.resumeFirst(with: .unavailable("таймаут запроса"))
@@ -3605,6 +3671,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: EventLogStore(storage: InMemoryEventLog()),
             snapshotReader: StubSnapshotReader(snapshotValue: utun5Snapshot()),
             geoProbe: StubGeoProbe(geoOutcome()),
+            ipChecker: StubIPChecker(),
             locator: StubLocator(
                 bundlePaths: [targetBundleID: targetPath, vpnAppID: vpnAppPath],
                 processes: defaultProcesses
@@ -3643,11 +3710,13 @@ final class GuardVMTests: XCTestCase {
         let notifier = SpyNotifier()
         let log = EventLogStore(storage: InMemoryEventLog())
         let probe = DelayedGeoProbe()
+        let checker = StubIPChecker()
         let vm = GuardVM(
             settings: settings,
             eventLog: log,
             snapshotReader: StubSnapshotReader(snapshotValue: healthySnapshot()),
             geoProbe: probe,
+            ipChecker: checker,
             locator: locator,
             resolver: StubResolver(mapping: [targetBundleID: targetPath, vpnAppID: vpnAppPath]),
             signaler: SpySignaler(),
@@ -3672,16 +3741,13 @@ final class GuardVMTests: XCTestCase {
         let firstEpisode = log.events.first?.episodeID
         let eventsAfterFirstKill = log.events.count
 
-        // ipinfo молчит с 429, адрес называет резервный сервис — доказанная неизменность
+        // Сервисы адреса молчат, ipinfo называет прежний адрес — доказанная неизменность
         // выхода: цели работают, и клиент к этому времени снова поднят.
+        locator.processes = defaultProcesses
+        checker.mode = .silent
         vm.handle(.geoSchedule)
         await probe.waitUntilStarted(atLeast: 2)
-        locator.processes = defaultProcesses
-        await probe.resumeFirst(with: .degraded(
-            previous: GeoReading(ip: "203.0.113.28", primaryCountry: "KZ",
-                                 confirmedCountry: "KZ", confirmSource: .freeipapi),
-            detail: "HTTP 429"
-        ))
+        await probe.resumeFirst(with: geoOutcome())
         await vm.awaitPendingProbe()
         XCTAssertEqual(vm.phase.title, "На страже")
         XCTAssertEqual(vm.statusColor, .yellow, "адрес доказанно тот же, а не свежий safe — зелёный тут врал бы")
@@ -3776,6 +3842,7 @@ final class GuardVMTests: XCTestCase {
             eventLog: EventLogStore(storage: InMemoryEventLog()),
             snapshotReader: StubSnapshotReader(snapshotValue: healthySnapshot()),
             geoProbe: probe,
+            ipChecker: StubIPChecker(),
             locator: locator,
             resolver: StubResolver(mapping: [targetBundleID: targetPath, vpnAppID: vpnAppPath]),
             signaler: SpySignaler(),
@@ -4128,5 +4195,688 @@ extension GuardVMTests {
         XCTAssertEqual(returner.calls.map(\.target), [200])
         XCTAssertEqual(returner.calls.first?.usingAutomation, false)
         XCTAssertEqual(modes.restored, 1)
+    }
+
+    // MARK: - Сервисы адреса
+
+    private func reading(ip: String, confirmed: String? = "KZ", primary: String = "KZ") -> GeoOutcome {
+        .resolved(GeoReading(
+            ip: ip, primaryCountry: primary, confirmedCountry: confirmed,
+            confirmSource: confirmed == nil ? nil : .freeipapi
+        ))
+    }
+
+    private func secondService() -> IPService {
+        IPService.custom(name: "myip", url: "https://myip.example/ip", jsonField: nil, headers: [])
+    }
+
+    /// Плановая проверка спрашивает только сервисы адреса: страна у выхода, чей адрес не менялся,
+    /// та же, и ipinfo с подтверждением на неё не тратятся.
+    func test_the_schedule_with_an_unchanged_address_does_not_ask_ipinfo() async {
+        let h = makeHarness(snapshot: healthySnapshot(), geo: geoOutcome())
+        h.vm.handle(.networkPath)
+        await h.vm.awaitPendingProbe()
+        let probesAfterColdStart = await h.probe.calls()
+        XCTAssertEqual(probesAfterColdStart, 1, "холодный старт — полная проба")
+
+        for _ in 0..<3 {
+            h.vm.handle(.geoSchedule)
+            await h.vm.awaitPendingProbe()
+        }
+
+        let probes = await h.probe.calls()
+        XCTAssertEqual(probes, 1, "ipinfo не спрашивался ни разу")
+        XCTAssertEqual(h.checker.calls, 4, "а сервисы адреса — на каждой проверке")
+        XCTAssertEqual(h.vm.phase.title, "На страже")
+        XCTAssertEqual(h.vm.statusColor, .green)
+        XCTAssertEqual(h.vm.lastAddressCheck?.agreement, .agreed("203.0.113.28"))
+    }
+
+    /// Кнопка «Проверить» — та же проверка адреса, что и плановая.
+    func test_the_button_asks_only_the_address_services_while_the_address_is_unchanged() async {
+        let h = makeHarness(snapshot: healthySnapshot(), geo: geoOutcome())
+        h.vm.handle(.networkPath)
+        await h.vm.awaitPendingProbe()
+
+        h.vm.recheckNow()
+        await h.vm.awaitPendingProbe()
+
+        let probes = await h.probe.calls()
+        XCTAssertEqual(probes, 1)
+        XCTAssertEqual(h.checker.calls, 2)
+    }
+
+    /// Смена пути ставит цели на паузу, как и прежде; а вот адрес остался тем же —
+    /// чтение переезжает на новый путь, и цели возвращаются без ipinfo: обычный safe,
+    /// а не «Помехи».
+    func test_the_same_address_on_a_new_path_resumes_the_targets_without_asking_ipinfo() async {
+        let h = makeHarness(snapshot: healthySnapshot(), geo: geoOutcome())
+        h.vm.handle(.networkPath)
+        await h.vm.awaitPendingProbe()
+
+        h.network.snapshotValue = NetworkSnapshot(
+            outgoing: OutgoingRoute(interface: "utun9", address: "198.18.0.1")
+        )
+        h.vm.handle(.networkPath)
+        XCTAssertEqual(h.signaler.batches.last?.signal, .stop, "цели встали на смене пути")
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.title, "На страже")
+        XCTAssertEqual(h.vm.statusColor, .green, "это не «Помехи»")
+        XCTAssertEqual(h.signaler.batches.last?.signal, .resume)
+        let probes = await h.probe.calls()
+        XCTAssertEqual(probes, 1, "ipinfo не спрашивался")
+
+        let batches = h.signaler.batches.count
+        h.vm.handle(.tick)
+        XCTAssertEqual(h.signaler.batches.count, batches, "вердикт переехал: второй паузы нет")
+    }
+
+    /// Новый адрес — страна неизвестна: цели встают сразу, а не после ответа ipinfo,
+    /// затем идёт полная проба с поводом «адрес сменился».
+    func test_a_new_address_pauses_at_once_and_then_asks_ipinfo() async {
+        let checks = CheckLogStore(storage: InMemoryCheckLog())
+        let h = makeDelayedHarness(snapshot: healthySnapshot(), checkLog: checks)
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+        XCTAssertEqual(h.vm.phase.title, "На страже")
+
+        h.checker.mode = .address("198.51.100.7")
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+
+        XCTAssertEqual(h.vm.phase.pausedReason, .addressChanged(observed: "198.51.100.7"))
+        XCTAssertEqual(h.signaler.batches.last?.signal, .stop, "пауза раньше ответа ipinfo")
+        XCTAssertTrue(h.signaler.killedBatches.isEmpty)
+
+        await h.probe.resumeFirst(with: reading(ip: "198.51.100.7"))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.title, "На страже")
+        XCTAssertEqual(h.signaler.batches.last?.signal, .resume)
+        XCTAssertEqual(
+            checks.all.filter { $0.trigger == .addressChanged }.count, 1,
+            "полная проба записана с поводом «адрес сменился»"
+        )
+
+        // Запомнен новый адрес: следующая проверка с ним ipinfo не спрашивает.
+        h.vm.handle(.geoSchedule)
+        await h.vm.awaitPendingProbe()
+        let starts = await h.probe.starts()
+        XCTAssertEqual(starts, 2)
+    }
+
+    /// Вернулись на прежний адрес — запоминается только последний, поэтому снова ipinfo.
+    func test_returning_to_the_previous_address_asks_ipinfo_again() async {
+        let h = makeDelayedHarness(snapshot: healthySnapshot())
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+
+        h.checker.mode = .address("198.51.100.7")
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        await h.probe.resumeFirst(with: reading(ip: "198.51.100.7"))
+        await h.vm.awaitPendingProbe()
+
+        h.checker.mode = .address("203.0.113.28")
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 3)
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+
+        let starts = await h.probe.starts()
+        XCTAssertEqual(starts, 3, "холодный старт, новый адрес, возврат на старый")
+        XCTAssertEqual(h.vm.phase.title, "На страже")
+    }
+
+    /// Расхождение — «не доказано»: пауза со своей причиной, ipinfo не спрашивается,
+    /// повтор на следующей проверке, а согласие возвращает цели.
+    func test_disagreeing_address_services_pause_the_targets_without_asking_ipinfo() async {
+        let h = makeHarness(snapshot: healthySnapshot(), geo: geoOutcome())
+        h.settings.addIPService(secondService())
+        h.vm.handle(.networkPath)
+        await h.vm.awaitPendingProbe()
+
+        h.checker.mode = .byName(["geojs": "203.0.113.28", "myip": "198.51.100.7"])
+        h.vm.handle(.geoSchedule)
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.title, "Выход не подтверждён")
+        XCTAssertEqual(h.vm.phase.pausedReason, .ipServicesDisagree([
+            AddressGroup(address: "203.0.113.28", services: ["geojs"]),
+            AddressGroup(address: "198.51.100.7", services: ["myip"]),
+        ]))
+        XCTAssertEqual(h.signaler.batches.last?.signal, .stop)
+        XCTAssertTrue(h.signaler.killedBatches.isEmpty, "расхождение — не доказательство")
+        var probes = await h.probe.calls()
+        XCTAssertEqual(probes, 1, "ipinfo при расхождении не спрашивается")
+
+        h.checker.mode = .address("203.0.113.28")
+        h.vm.handle(.geoSchedule)
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.title, "На страже", "согласие вернуло цели")
+        XCTAssertEqual(h.signaler.batches.last?.signal, .resume)
+        probes = await h.probe.calls()
+        XCTAssertEqual(probes, 1, "адрес тот же, что у запомненного чтения")
+    }
+
+    /// Молчание сервисов адреса — не расхождение. ipinfo назвал прежний адрес —
+    /// тот же выход, цели работают, но зелёный тут врал бы.
+    func test_silent_address_services_with_ipinfo_naming_the_same_address_show_interference() async {
+        let h = makeHarness(snapshot: healthySnapshot(), geo: geoOutcome())
+        h.vm.handle(.networkPath)
+        await h.vm.awaitPendingProbe()
+        let batches = h.signaler.batches.count
+
+        h.checker.mode = .silent
+        h.vm.handle(.geoSchedule)
+        await h.vm.awaitPendingProbe()
+
+        let probes = await h.probe.calls()
+        XCTAssertEqual(probes, 2, "недостаточно ответов — ipinfo спрашивается как источник адреса")
+        XCTAssertEqual(h.vm.phase.title, "На страже")
+        XCTAssertEqual(h.vm.statusColor, .yellow)
+        XCTAssertEqual(h.vm.phase.action, .run, "цели работают")
+        XCTAssertEqual(h.signaler.batches.count, batches, "ни паузы, ни завершения")
+        XCTAssertEqual(h.vm.phase.reading?.ip, "203.0.113.28")
+    }
+
+    /// Недостаточно ответов, а ipinfo назвал другой адрес — решает его ответ, как обычно.
+    func test_silent_address_services_with_ipinfo_naming_another_address_follow_ipinfo() async {
+        let h = makeDelayedHarness(snapshot: healthySnapshot())
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+
+        h.checker.mode = .silent
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        await h.probe.resumeFirst(with: reading(ip: "198.51.100.7"))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase, .protected(GeoReading(
+            ip: "198.51.100.7", primaryCountry: "KZ", confirmedCountry: "KZ", confirmSource: .freeipapi
+        )))
+    }
+
+    /// Недостаточно ответов, и ipinfo тоже молчит — адреса никто не назвал: пауза.
+    func test_silent_address_services_and_silent_ipinfo_pause_the_targets() async {
+        let h = makeDelayedHarness(snapshot: healthySnapshot())
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+
+        h.checker.mode = .silent
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        await h.probe.resumeFirst(with: .unavailable("таймаут запроса"))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.title, "Выход не подтверждён")
+        XCTAssertEqual(h.vm.phase.pausedReason, .geoUnavailable("таймаут запроса"))
+        XCTAssertTrue(h.signaler.killedBatches.isEmpty)
+    }
+
+    /// Неполное чтение (страна без подтверждения) решением было «не доказано»:
+    /// пока цели стоят, полная проба повторяется на каждой проверке.
+    func test_an_incomplete_reading_repeats_the_full_probe_on_every_check() async {
+        let h = makeHarness(snapshot: healthySnapshot(), geo: geoOutcome(confirmed: nil))
+        h.vm.handle(.networkPath)
+        await h.vm.awaitPendingProbe()
+        XCTAssertEqual(h.vm.phase.title, "Выход не подтверждён")
+
+        for _ in 0..<2 {
+            h.vm.handle(.geoSchedule)
+            await h.vm.awaitPendingProbe()
+        }
+
+        let probes = await h.probe.calls()
+        XCTAssertEqual(probes, 3, "адрес тот же, но чтение неполное — ipinfo на каждой проверке")
+        XCTAssertEqual(h.vm.phase.action, .pause)
+    }
+
+    /// Неудачная проверка адреса из расписания остаётся в журнале проверок — как и раньше
+    /// неудачная проба: удача расписания — рутина, а молчание сервисов — нет.
+    func test_a_failed_address_check_is_recorded_while_a_routine_one_is_not() async {
+        let checks = CheckLogStore(storage: InMemoryCheckLog())
+        let h = makeDelayedHarness(snapshot: healthySnapshot(), checkLog: checks)
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+        let recordedAfterColdStart = checks.all.count
+
+        h.vm.handle(.geoSchedule)
+        await h.vm.awaitPendingProbe()
+        XCTAssertEqual(checks.all.count, recordedAfterColdStart, "согласие по расписанию — рутина")
+
+        h.checker.mode = .silent
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+
+        // Молчание сервисов ведёт к полной пробе: запись одна, у пробы, а трассы сервисов адреса
+        // идут в ней первыми. Пока проба в полёте, записи нет вовсе.
+        XCTAssertEqual(checks.all.count, recordedAfterColdStart)
+        await h.probe.resumeFirst(with: .unavailable("таймаут запроса"))
+        await h.vm.awaitPendingProbe()
+
+        let failed = checks.all.filter { $0.trigger == .schedule && $0.outcome == .failed }
+        XCTAssertEqual(failed.count, 1, "одна запись на попытку")
+        // У заглушки отказавшей пробы трасс нет, поэтому видны только трассы сервисов адреса:
+        // они остаются в записи пробы, а не теряются вместе с отдельной записью проверки адреса.
+        XCTAssertEqual(failed.first?.services.map(\.service), ["geojs"])
+        XCTAssertEqual(checks.all.count, recordedAfterColdStart + 1)
+        h.vm.stop()
+    }
+
+    /// Проверка адреса без последующей пробы записывается сама — по прежним правилам.
+    /// Расхождение — неудача, и плановая проверка оставляет его в журнале с текстом расхождения.
+    func test_a_disagreement_is_recorded_as_a_failed_address_check_with_the_reason_text() async {
+        let checks = CheckLogStore(storage: InMemoryCheckLog())
+        let h = makeDelayedHarness(snapshot: healthySnapshot(), checkLog: checks)
+        h.settings.addIPService(secondService())
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+        let before = checks.all.count
+
+        h.checker.mode = .byName(["geojs": "203.0.113.28", "myip": "198.51.100.7"])
+        h.vm.handle(.geoSchedule)
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(checks.all.count, before + 1)
+        let record = checks.all.first
+        XCTAssertEqual(record?.trigger, .schedule)
+        XCTAssertEqual(record?.outcome, .failed)
+        XCTAssertEqual(
+            record?.detail, "Сервисы адреса разошлись: geojs — 203.0.113.28; myip — 198.51.100.7"
+        )
+        XCTAssertEqual(record?.services.map(\.service), ["geojs", "myip"])
+    }
+
+    /// Полная проба из-за нового адреса — одна запись с поводом «адрес сменился»:
+    /// сначала трассы сервисов адреса, затем трассы пробы.
+    func test_a_full_probe_after_an_address_check_is_one_record_with_both_sets_of_traces() async {
+        let checks = CheckLogStore(storage: InMemoryCheckLog())
+        let h = makeDelayedHarness(snapshot: healthySnapshot(), checkLog: checks)
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+        XCTAssertEqual(checks.all.count, 1, "холодный старт — одна запись, а не две")
+        XCTAssertEqual(checks.all.first?.trigger, .networkChange)
+        XCTAssertEqual(checks.all.first?.services.map(\.service), ["geojs", "ipinfo"])
+
+        h.checker.mode = .address("198.51.100.7")
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        await h.probe.resumeFirst(with: reading(ip: "198.51.100.7"))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(checks.all.count, 2, "одна запись на попытку")
+        let record = checks.all.first
+        XCTAssertEqual(record?.trigger, .addressChanged)
+        XCTAssertEqual(record?.outcome, .answered)
+        XCTAssertEqual(record?.services.map(\.service), ["geojs", "ipinfo"])
+        XCTAssertEqual(record?.ip, "198.51.100.7")
+    }
+
+    // MARK: - Отметка о конце проверки и расхождение после смены пути
+
+    /// `weto check` ждёт отметку конца всей проверки: пока полная проба в полёте,
+    /// отметка прежняя, а не время промежуточной проверки адреса.
+    func test_the_last_check_time_moves_only_when_the_whole_check_is_over() async {
+        let clock = TestClock()
+        let h = makeDelayedHarness(snapshot: healthySnapshot(), now: { clock.now })
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+        let coldStart = clock.now
+        XCTAssertEqual(h.vm.lastCheckedAt, coldStart)
+
+        clock.advance(by: 5)
+        h.checker.mode = .address("198.51.100.7")
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+
+        XCTAssertEqual(h.vm.lastAddressCheck?.checkedAt, clock.now, "проверка адреса уже состоялась")
+        XCTAssertEqual(h.vm.lastCheckedAt, coldStart, "а вся проверка — ещё нет")
+
+        clock.advance(by: 1)
+        await h.probe.resumeFirst(with: reading(ip: "198.51.100.7"))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.lastCheckedAt, clock.now)
+    }
+
+    /// Проверка, которой хватило адресов, кончается сразу — отметка тоже.
+    func test_the_last_check_time_moves_after_an_address_check_that_needs_no_probe() async {
+        let clock = TestClock()
+        let h = makeHarness(snapshot: healthySnapshot(), geo: geoOutcome(), now: { clock.now })
+        h.vm.handle(.networkPath)
+        await h.vm.awaitPendingProbe()
+
+        clock.advance(by: 5)
+        h.vm.handle(.geoSchedule)
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.lastCheckedAt, clock.now)
+    }
+
+    /// Новый адрес на новом пути, ipinfo молчит: ответ про путь есть, и такты его не повторяют.
+    func test_a_new_address_waiting_for_ipinfo_is_not_asked_again_by_every_tick() async {
+        let h = makeDelayedHarness(snapshot: healthySnapshot())
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+
+        h.network.snapshotValue = NetworkSnapshot(
+            outgoing: OutgoingRoute(interface: "utun9", address: "198.18.0.1")
+        )
+        h.checker.mode = .address("198.51.100.7")
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        await h.probe.resumeFirst(with: .unavailable("таймаут запроса"))
+        await h.vm.awaitPendingProbe()
+        XCTAssertEqual(h.vm.phase.pausedReason, .addressChanged(observed: "198.51.100.7"))
+        let calls = h.checker.calls
+
+        for _ in 0..<5 {
+            h.vm.handle(.tick)
+            await h.vm.awaitPendingProbe()
+        }
+
+        XCTAssertEqual(h.checker.calls, calls)
+    }
+
+    /// Расхождение после смены отпечатка — это ответ про новый путь. Без отметки каждый такт
+    /// заново объявлял потерю и просил проверку через 0,3 с: сервисы опрашивались раз в секунду
+    /// с небольшим, и ключ с дневным лимитом выгорал. Повтор идёт по расписанию, цели стоят,
+    /// а потолок паузы считается дальше.
+    func test_a_disagreement_on_a_new_path_is_repeated_by_the_schedule_not_by_every_tick() async {
+        let clock = TestClock()
+        let h = makeHarness(snapshot: healthySnapshot(), geo: geoOutcome(), now: { clock.now })
+        h.settings.addIPService(secondService())
+        h.vm.handle(.networkPath)
+        await h.vm.awaitPendingProbe()
+
+        h.network.snapshotValue = NetworkSnapshot(
+            outgoing: OutgoingRoute(interface: "utun9", address: "198.18.0.1")
+        )
+        h.checker.mode = .byName(["geojs": "203.0.113.28", "myip": "198.51.100.7"])
+        h.vm.handle(.networkPath)
+        await h.vm.awaitPendingProbe()
+        XCTAssertEqual(h.vm.phase.title, "Выход не подтверждён")
+        let callsAfterTheAnswer = h.checker.calls
+        let batches = h.signaler.batches.count
+        let pausedSince = h.vm.phase.pausedSince
+
+        for _ in 0..<5 {
+            clock.advance(by: 1)
+            h.vm.handle(.tick)
+            await h.vm.awaitPendingProbe()
+        }
+
+        XCTAssertEqual(h.checker.calls, callsAfterTheAnswer, "такты сервисов адреса не спрашивают")
+        XCTAssertEqual(h.signaler.batches.count, batches, "цели стоят, ничего нового им не послано")
+        XCTAssertEqual(h.vm.phase.pausedSince, pausedSince, "отсчёт паузы не перезапускался")
+
+        h.vm.handle(.geoSchedule)
+        await h.vm.awaitPendingProbe()
+        XCTAssertEqual(h.checker.calls, callsAfterTheAnswer + 1, "по расписанию — спрашивают")
+        XCTAssertEqual(h.vm.phase.title, "Выход не подтверждён")
+
+        // Отсчёт паузы не перезапускался: потолок по-прежнему от её начала.
+        clock.advance(by: 120)
+        h.vm.handle(.tick)
+        XCTAssertFalse(h.signaler.killedBatches.isEmpty, "потолок паузы дошёл до завершения")
+    }
+
+    // MARK: - Сервисы согласились, а ipinfo назвал другой адрес
+
+    private static let servicesSay = "198.51.100.231"
+    private static let ipinfoSays = "198.51.100.99"
+    private static let disagreementText =
+        "Сервисы адреса разошлись: geojs — 198.51.100.231; ipinfo — 198.51.100.99"
+
+    /// Холодный старт и затем смена адреса, на которой полная проба называет не тот адрес.
+    private func pausedOnADiagreeingIPInfo(
+        checks: CheckLogStore = CheckLogStore(storage: InMemoryCheckLog()), now: @escaping () -> Date = Date.init
+    ) async -> DelayedHarness {
+        let h = makeDelayedHarness(snapshot: healthySnapshot(), checkLog: checks, now: now)
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+
+        h.checker.mode = .address(Self.servicesSay)
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        XCTAssertEqual(h.vm.phase.pausedReason, .addressChanged(observed: Self.servicesSay), "пауза раньше ответа ipinfo")
+        await h.probe.resumeFirst(with: reading(ip: Self.ipinfoSays))
+        await h.vm.awaitPendingProbe()
+        return h
+    }
+
+    /// Сервисы согласились на A, а ipinfo назвал B ≠ A: какой адрес наш, неизвестно. Цели стоят,
+    /// страна ipinfo про не тот адрес их не возвращает; пауза, начатая сменой адреса, получает
+    /// настоящую причину — расхождение с ipinfo отдельной группой, и журнал называет её же.
+    func test_an_ipinfo_address_that_differs_from_the_services_pauses_with_the_disagreement() async {
+        let h = await pausedOnADiagreeingIPInfo()
+
+        XCTAssertEqual(h.vm.phase.pausedReason, .ipServicesDisagree([
+            AddressGroup(address: Self.servicesSay, services: ["geojs"]),
+            AddressGroup(address: Self.ipinfoSays, services: ["ipinfo"]),
+        ]))
+        XCTAssertEqual(h.vm.phase.pausedReason?.displayText, Self.disagreementText)
+        XCTAssertEqual(h.signaler.batches.map(\.signal), [.stop, .resume, .stop],
+                       "холодный старт встал и вернулся; смена адреса встала, страна ipinfo целей не возвращает")
+        XCTAssertTrue(h.signaler.killedBatches.isEmpty)
+        let newest = h.log.events.filter { $0.episodeID == h.log.events.first?.episodeID }
+        XCTAssertEqual(Set(newest.map(\.reasonText)), [Self.disagreementText], "эпизод назвал настоящую причину")
+    }
+
+    /// Расхождение не перезапускает отсчёт: потолок — от начала паузы, начатой сменой адреса.
+    func test_the_disagreement_does_not_restart_the_pause_countdown() async {
+        let clock = TestClock()
+        let h = makeDelayedHarness(snapshot: healthySnapshot(), now: { clock.now })
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+
+        h.checker.mode = .address(Self.servicesSay)
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        let started = h.vm.phase.pausedSince
+        XCTAssertNotNil(started)
+
+        clock.advance(by: 30)
+        await h.probe.resumeFirst(with: reading(ip: Self.ipinfoSays))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.pausedSince, started)
+        XCTAssertEqual(h.vm.phase.pausedReason?.displayText, Self.disagreementText)
+
+        clock.advance(by: 31)
+        h.vm.handle(.tick)
+        XCTAssertFalse(h.signaler.killedBatches.isEmpty, "потолок считается от начала паузы")
+    }
+
+    /// Чтение B не запоминается: вернулись к прежнему адресу — цели продолжают по запомненному
+    /// чтению, а ipinfo не спрашивается.
+    func test_the_ipinfo_address_is_not_remembered_as_the_established_reading() async {
+        let h = await pausedOnADiagreeingIPInfo()
+        let starts = await h.probe.starts()
+        XCTAssertEqual(starts, 2)
+
+        h.checker.mode = .address("203.0.113.28")
+        h.vm.handle(.geoSchedule)
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.title, "На страже")
+        XCTAssertEqual(h.signaler.batches.last?.signal, .resume)
+        let after = await h.probe.starts()
+        XCTAssertEqual(after, 2, "запомненное чтение осталось прежним")
+    }
+
+    /// Чтение B не запоминается и в показаниях: ни попап, ни запись эпизода не называют ни адрес B,
+    /// ни страну B — они описывают прежнее чтение. Адрес B виден только отдельной группой
+    /// расхождения, трассы ipinfo остаются в отчёте.
+    func test_the_ipinfo_reading_of_a_disagreement_reaches_neither_the_popup_nor_the_episode() async {
+        let h = makeDelayedHarness(snapshot: healthySnapshot())
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+
+        h.checker.mode = .address(Self.servicesSay)
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        await h.probe.resumeFirst(with: reading(ip: Self.ipinfoSays, confirmed: "DE", primary: "DE"))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.pausedReason?.displayText, Self.disagreementText)
+        XCTAssertEqual(h.vm.lastReading?.ip, "203.0.113.28", "в показаниях прежнее чтение")
+        XCTAssertEqual(h.vm.lastReading?.primaryCountry, "KZ")
+        XCTAssertEqual(
+            h.vm.lastReport?.traces.map(\.service).contains("ipinfo"), true, "трассы ipinfo остались в отчёте"
+        )
+
+        let popup = StatusPresentation.lines(
+            for: h.vm.phase, report: h.vm.lastReport, addressCheck: h.vm.lastAddressCheck,
+            reading: h.vm.lastReading
+        )
+        XCTAssertFalse(popup.contains { $0.value.contains("DE") }, "страна B в попапе: \(popup)")
+
+        let events = h.log.events
+        XCTAssertFalse(events.isEmpty)
+        XCTAssertEqual(Set(events.compactMap(\.ip)), ["203.0.113.28"], "адрес B в записях эпизода")
+        XCTAssertEqual(Set(events.compactMap(\.country)), ["KZ"], "страна B в записях эпизода")
+        XCTAssertFalse(events.contains { $0.confirmedCountry == "DE" })
+    }
+
+    /// Холодный старт: прежнего чтения нет, и чтение B его не заменяет — показаний нет вовсе.
+    func test_a_cold_start_disagreement_leaves_no_reading_to_show() async {
+        let h = makeDelayedHarness(snapshot: healthySnapshot())
+        h.checker.mode = .address(Self.servicesSay)
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: reading(ip: Self.ipinfoSays, confirmed: "DE", primary: "DE"))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertNil(h.vm.lastReading)
+        XCTAssertNil(h.log.events.compactMap(\.ip).first)
+        XCTAssertNil(h.log.events.compactMap(\.country).first)
+    }
+
+    /// Дальше обычный цикл: проверка адреса и полная проба повторяются, пока ipinfo расходится;
+    /// когда сошлись — решение обычное, и цели продолжают.
+    func test_the_check_repeats_until_ipinfo_and_the_services_agree() async {
+        let h = await pausedOnADiagreeingIPInfo()
+
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 3)
+        await h.probe.resumeFirst(with: reading(ip: Self.ipinfoSays))
+        await h.vm.awaitPendingProbe()
+        XCTAssertEqual(h.vm.phase.pausedReason?.displayText, Self.disagreementText, "расходятся — стоят дальше")
+        XCTAssertEqual(h.signaler.batches.map(\.signal), [.stop, .resume, .stop], "второго стопа нет")
+
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 4)
+        await h.probe.resumeFirst(with: reading(ip: Self.servicesSay))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.title, "На страже")
+        XCTAssertEqual(h.signaler.batches.last?.signal, .resume)
+        XCTAssertTrue(h.signaler.killedBatches.isEmpty)
+    }
+
+    /// Холодный старт: запомненного чтения нет, пауза ждала ответа — расхождение становится её причиной.
+    func test_a_cold_start_with_a_diverging_ipinfo_pauses_with_the_disagreement_as_the_reason() async {
+        let h = makeDelayedHarness(snapshot: healthySnapshot())
+        h.checker.mode = .address(Self.servicesSay)
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: reading(ip: Self.ipinfoSays))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.pausedReason?.displayText, Self.disagreementText)
+        XCTAssertEqual(h.signaler.batches.last?.signal, .stop)
+        XCTAssertTrue(h.signaler.killedBatches.isEmpty)
+    }
+
+    /// Ответ получен — любой, включая расхождение: повтор идёт по расписанию, а не на каждом такте.
+    func test_a_diverging_ipinfo_is_repeated_by_the_schedule_not_by_every_tick() async {
+        let h = await pausedOnADiagreeingIPInfo()
+        let calls = h.checker.calls
+        let starts = await h.probe.starts()
+
+        for _ in 0..<5 {
+            h.vm.handle(.tick)
+            await h.vm.awaitPendingProbe()
+        }
+
+        XCTAssertEqual(h.checker.calls, calls, "такт сервисов адреса не просит")
+        let after = await h.probe.starts()
+        XCTAssertEqual(after, starts, "и полной пробы тоже")
+    }
+
+    /// Расхождение — неудача проверки с подробностью, а трассы ipinfo лежат рядом с трассами сервисов.
+    func test_an_ipinfo_divergence_is_recorded_as_a_failed_check_with_both_traces() async {
+        let checks = CheckLogStore(storage: InMemoryCheckLog())
+        _ = await pausedOnADiagreeingIPInfo(checks: checks)
+
+        let record = checks.all.first
+        XCTAssertEqual(record?.outcome, .failed)
+        XCTAssertEqual(record?.detail, Self.disagreementText)
+        XCTAssertEqual(record?.services.map(\.service), ["geojs", "ipinfo"])
+        XCTAssertNil(record?.country, "страна про не тот адрес в запись не идёт")
+    }
+
+    /// Сервисы и ipinfo сошлись на новом адресе — ничего необычного: решает страна.
+    func test_an_ipinfo_address_equal_to_the_services_is_decided_as_before() async {
+        let h = makeDelayedHarness(snapshot: healthySnapshot())
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+
+        h.checker.mode = .address(Self.servicesSay)
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        await h.probe.resumeFirst(with: .resolved(GeoReading(
+            ip: Self.servicesSay, primaryCountry: "RU", confirmedCountry: "RU", confirmSource: .freeipapi
+        )))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase, .danger(.blockedCountry(code: "RU", source: "ipinfo")))
+    }
+
+    /// Правка списка сервисов цели не трогает и вердикт не обесценивает.
+    func test_editing_the_address_services_does_not_touch_the_targets_or_the_verdict() async {
+        let h = makeHarness(snapshot: healthySnapshot(), geo: geoOutcome())
+        h.vm.handle(.networkPath)
+        await h.vm.awaitPendingProbe()
+        let batches = h.signaler.batches.count
+
+        h.settings.addIPService(secondService())
+        h.vm.handle(.tick)
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.title, "На страже")
+        XCTAssertEqual(h.signaler.batches.count, batches)
+        let probes = await h.probe.calls()
+        XCTAssertEqual(probes, 1)
     }
 }

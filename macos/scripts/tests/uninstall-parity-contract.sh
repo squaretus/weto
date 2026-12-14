@@ -41,12 +41,25 @@ check "настройки" 'Preferences/com.weto.shared.plist' \
     "$MAINTENANCE" 'removePersistentDomain'
 check "токен ipinfo" 'delete-generic-password' \
     "$MAINTENANCE" 'secrets\.write\(nil'
+check "значения секретных заголовков сервисов адреса" \
+    'delete-generic-password -s com.weto.ipinfo -a ip-service-secrets' \
+    "$MAINTENANCE" 'secrets\.write\(nil, account: Constants\.ipServiceSecretsAccount'
+grep -q 'ipServiceSecretsAccount = "ip-service-secrets"' Sources/WetoCore/Constants.swift \
+    || fail "account секретов сервисов адреса в коде разошёлся со скриптом"
 check "LaunchDaemon демона" 'LaunchDaemons/com.weto.helper.plist' \
     "$CONFIGURATION" 'daemonPlistPath: "/Library/LaunchDaemons/'
 check "бинарник демона" 'PrivilegedHelperTools/com.weto.helper' \
     "$CONFIGURATION" 'daemonBinaryPath: "/Library/PrivilegedHelperTools/'
 check "рабочий каталог демона" '/var/db/weto' \
-    "$CONFIGURATION" 'additionalUninstallPaths: \["/var/db/weto"\]'
+    "$CONFIGURATION" '^ +"/var/db/weto",$'
+# Журнал демона и его прежний файл: ротация оставляет `.1`, и снимать надо оба.
+check "журнал демона" 'Logs/weto-helper\.log$' \
+    "$CONFIGURATION" '^ +"/Library/Logs/weto-helper\.log",$'
+check "прежний журнал демона" 'weto-helper.log.1' \
+    "$CONFIGURATION" '^ +"/Library/Logs/weto-helper\.log\.1",$'
+# Путь журнала в конфигурации — тот, что демон пишет и что здесь снимается.
+grep -q 'logFilePath: "/Library/Logs/weto-helper.log"' "$CONFIGURATION" \
+    || fail "путь журнала демона в конфигурации разошёлся со скриптом удаления"
 check "само приложение" '/Applications/Weto.app' \
     "$CONFIGURATION" 'installedAppPath: "/Applications/Weto.app"'
 check "чек установки пакета" 'pkgutil --forget' \

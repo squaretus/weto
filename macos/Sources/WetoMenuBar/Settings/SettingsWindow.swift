@@ -42,6 +42,11 @@ struct SettingsWindow: View {
                     case .settings:
                         TargetsCard()
                         NetworkSettingsCard()
+                        IPServicesCard(
+                            settings: coordinator.settings,
+                            guardVM: coordinator.guardVM,
+                            checker: coordinator.ipChecker
+                        )
                         GeoListCard(
                             title: "Чёрный список",
                             emptyText: "Список пуст",

@@ -40,6 +40,11 @@ public struct UpdateInfo: Codable, Equatable, Sendable {
     /// Пустая строка означает «ставить нечего».
     public let downloadURL: String
 
+    /// `SHA256SUMS` и `SHA256SUMS.sig` того же релиза. Пустая строка — ассета нет,
+    /// то есть релиз не подписан.
+    public let checksumsURL: String
+    public let signatureURL: String
+
     public let releaseNotes: String?
     public let isNewer: Bool
 
@@ -48,6 +53,8 @@ public struct UpdateInfo: Codable, Equatable, Sendable {
         latestVersion: String,
         releaseURL: String,
         downloadURL: String = "",
+        checksumsURL: String = "",
+        signatureURL: String = "",
         releaseNotes: String? = nil,
         isNewer: Bool
     ) {
@@ -55,6 +62,8 @@ public struct UpdateInfo: Codable, Equatable, Sendable {
         self.latestVersion = latestVersion
         self.releaseURL = releaseURL
         self.downloadURL = downloadURL
+        self.checksumsURL = checksumsURL
+        self.signatureURL = signatureURL
         self.releaseNotes = releaseNotes
         self.isNewer = isNewer
     }
@@ -109,14 +118,19 @@ public enum ReleaseParser {
             return .failure(ParseError.invalidVersion(currentVersion))
         }
 
-
-        let pkg = release.assets?.first { $0.name.hasSuffix(configuration.assetSuffix) }
+        // Ассеты берутся по точному имени: имя пакета строится из версии тега,
+        // иначе старый подписанный ассет выдавался бы в новом релизе за новый.
+        func url(named name: String) -> String {
+            release.assets?.first { $0.name == name }?.browser_download_url ?? ""
+        }
 
         return .success(UpdateInfo(
             currentVersion: currentVersion,
             latestVersion: versionString,
             releaseURL: release.html_url ?? configuration.releasesPageURL,
-            downloadURL: pkg?.browser_download_url ?? "",
+            downloadURL: url(named: configuration.assetName(forVersion: versionString)),
+            checksumsURL: url(named: ReleaseSignatureAssets.checksums),
+            signatureURL: url(named: ReleaseSignatureAssets.signature),
             releaseNotes: release.body,
             isNewer: current < latest
         ))

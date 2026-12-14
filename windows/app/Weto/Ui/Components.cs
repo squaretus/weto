@@ -489,17 +489,20 @@ public static class Components
         };
     }
 
-    /// <summary>Строка данных: ключ faint, значение dim, цифры табличные.</summary>
-    public static StackPanel DataRow(Line line) => new()
+    /// <summary>
+    /// Строка данных: ключ faint, значение dim, цифры табличные. Пустой ключ —
+    /// строка без ключа: продолжение предыдущей (второй адрес при расхождении сервисов).
+    /// </summary>
+    public static StackPanel DataRow(Line line)
     {
-        Orientation = Orientation.Horizontal,
-        Spacing = 4,
-        Children =
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        if (line.Key.Length > 0)
         {
-            Text(line.Key + ":", "Data", "Faint"),
-            Text(line.Value, "Data", "Dim"),
-        },
-    };
+            row.Children.Add(Text(line.Key + ":", "Data", "Faint"));
+        }
+        row.Children.Add(Text(line.Value, "Data", "Dim"));
+        return row;
+    }
 
     /// <summary>Значок паузы: капсула amber 16 % с отсчётом до потолка.</summary>
     public static Border PauseBadge(string countdown)

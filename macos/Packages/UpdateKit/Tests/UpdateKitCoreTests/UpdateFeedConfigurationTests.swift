@@ -8,11 +8,15 @@ final class UpdateFeedConfigurationTests: XCTestCase {
         repository: "weto",
         appDisplayName: "Weto",
         assetSuffix: ".pkg",
+        assetNameTemplate: "Weto-{version}.pkg",
+        releaseSigningPublicKey: "",
         machServiceName: "com.weto.helper",
         installedAppPath: "/Applications/Weto.app",
         clientExecutablePaths: ["/Applications/Weto.app/Contents/MacOS/WetoMenuBar"],
         debugClientExecutableSuffixes: [],
         workingDirectory: "/var/db/weto/updates",
+        clientPinPath: "/var/db/weto/client-cdhash",
+        uninstallRightName: "com.weto.helper.uninstall",
         daemonPlistPath: "/Library/LaunchDaemons/com.weto.helper.plist",
         daemonBinaryPath: "/Library/PrivilegedHelperTools/com.weto.helper",
         logSubsystem: "com.weto.helper",
@@ -35,6 +39,10 @@ final class UpdateFeedConfigurationTests: XCTestCase {
 
     func test_package_path_lives_inside_the_working_directory() {
         XCTAssertEqual(configuration.packagePath, "/var/db/weto/updates/update.pkg")
+    }
+
+    func test_asset_name_is_built_from_the_tag_version() {
+        XCTAssertEqual(configuration.assetName(forVersion: "1.2.0"), "Weto-1.2.0.pkg")
     }
 
     /// Значения по умолчанию — час между проверками и опрос прогресса чаще,

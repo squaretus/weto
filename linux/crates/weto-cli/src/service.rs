@@ -146,6 +146,45 @@ pub fn is_build_output(executable: &Path) -> bool {
     })
 }
 
+/// Первый на пути от бинарника к `top` компонент, которому системную службу
+/// доверить нельзя: владелец не `owner` (root — `0`) или запись открыта группе
+/// либо всем. Подменить такой файл или каталог может не-root, и root запустил
+/// бы его код при следующем старте. `None` — вся цепочка закрыта.
+///
+/// Путь сперва разворачивается (симлинк в `ExecStart` systemd пройдёт сам, и
+/// подменить можно то, на что он ведёт); не читается он — не доверен.
+/// У настоящей системы `top` — `/`; параметрами владелец и верх цепочки
+/// стали ради теста на временных каталогах, где root нет.
+pub fn untrusted_component(executable: &Path, owner: u32, top: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(resolved) = executable.canonicalize() else {
+        return Some(executable.to_path_buf());
+    };
+    let mut current = resolved.as_path();
+    loop {
+        let open = std::fs::metadata(current)
+            .map(|meta| meta.uid() != owner || meta.mode() & 0o022 != 0)
+            .unwrap_or(true);
+        if open {
+            return Some(current.to_path_buf());
+        }
+        match current.parent() {
+            Some(parent) if current != top => current = parent,
+            _ => return None,
+        }
+    }
+}
+
+/// Отказ в установке системной службы — дословно, одинаков на обеих платформах.
+pub fn untrusted_binary_text(path: &Path) -> String {
+    format!(
+        "Системная служба запускает weto от root, поэтому файл и его каталоги должны \
+         принадлежать root и быть закрыты для записи остальным: {}. \
+         Установите weto в /usr/local/bin.",
+        path.display()
+    )
+}
+
 /// Linger выключен: без него пользовательский менеджер systemd умирает
 /// с выходом из последнего сеанса ssh — и охрана вместе с ним.
 pub fn linger_disabled(loginctl_output: &str) -> bool {

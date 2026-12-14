@@ -29,10 +29,115 @@ struct GuardStatus: Codable, Equatable {
     /// Версия новее установленной, найденная работающей охраной, или `null`.
     /// Старый файл без поля читается как «обновления нет».
     var updateAvailable: String? = nil
+    /// Имена активных сервисов адреса. Расширение общего формата (так же у Linux):
+    /// файл прежней охраны читается как «список неизвестен».
+    var ipServices: [String] = []
+    /// Последняя проверка адреса или `null`, пока охрана её не делала.
+    var addressCheck: AddressCheckStatus? = nil
 
     private enum CodingKeys: String, CodingKey {
         case version, pid, updatedAt, lastProbeAt, phase, pauseDeadline, reading, outgoing, vpn, targets,
-             pauseCeilingSeconds, updateAvailable
+             pauseCeilingSeconds, updateAvailable, ipServices, addressCheck
+    }
+
+    /// Исход последней проверки адреса: что назвал каждый сервис и чем кончилось.
+    struct AddressCheckStatus: Codable, Equatable {
+        var checkedAt: Date
+        /// `agreed | disagreed | insufficient`.
+        var outcome: String
+        /// Согласованный адрес — только у `agreed`.
+        var address: String?
+        var answers: [AddressAnswerStatus]
+
+        init(checkedAt: Date, outcome: String, address: String?, answers: [AddressAnswerStatus]) {
+            self.checkedAt = checkedAt
+            self.outcome = outcome
+            self.address = address
+            self.answers = answers
+        }
+
+        init(_ report: AddressCheckReport) {
+            checkedAt = report.checkedAt
+            switch report.agreement {
+            case .agreed(let value): outcome = "agreed"; address = value
+            case .disagreed: outcome = "disagreed"; address = nil
+            case .insufficient: outcome = "insufficient"; address = nil
+            }
+            answers = report.readings.map { reading in
+                switch reading.answer {
+                case .address(let value):
+                    return AddressAnswerStatus(name: reading.name, address: value, failure: nil)
+                case .failure:
+                    // Текст отказа — как его показывает проверка при добавлении сервиса.
+                    return AddressAnswerStatus(
+                        name: reading.name, address: nil,
+                        failure: AddressCheck.verdict(of: reading.answer, reference: nil).text
+                    )
+                }
+            }
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(checkedAt, forKey: .checkedAt)
+            try c.encode(outcome, forKey: .outcome)
+            try c.encode(address, forKey: .address)
+            try c.encode(answers, forKey: .answers)
+        }
+
+        /// Адрес, названный сервисом, — если назвал.
+        func address(of service: String) -> String? {
+            answers.first { $0.name == service }?.address
+        }
+
+        /// Одной строкой: согласие — адрес и кто его назвал, расхождение — по адресу
+        /// на группу, недостаточно — кто промолчал.
+        var text: String {
+            let groups = Self.groups(answers)
+            let silent = answers.filter { $0.address == nil }.map(\.name)
+            let silentText = silent.isEmpty ? nil : AddressCheck.silentText(silent)
+            let grouped = groups.map { "\($0.services.joined(separator: ", ")) — \($0.address)" }
+                .joined(separator: "; ")
+            switch outcome {
+            case "agreed": return silentText.map { grouped + "; " + $0 } ?? grouped
+            case "disagreed": return grouped
+            default: return silentText ?? "сервисы адреса не дали согласия"
+            }
+        }
+
+        /// Группы по адресу: больше сервисов — раньше, при равенстве — по первому появлению.
+        private static func groups(_ answers: [AddressAnswerStatus]) -> [AddressGroup] {
+            var groups: [AddressGroup] = []
+            for answer in answers {
+                guard let address = answer.address else { continue }
+                if let index = groups.firstIndex(where: { $0.address == address }) {
+                    groups[index] = AddressGroup(address: address, services: groups[index].services + [answer.name])
+                } else {
+                    groups.append(AddressGroup(address: address, services: [answer.name]))
+                }
+            }
+            return groups.enumerated()
+                .sorted { lhs, rhs in
+                    lhs.element.services.count != rhs.element.services.count
+                        ? lhs.element.services.count > rhs.element.services.count
+                        : lhs.offset < rhs.offset
+                }
+                .map(\.element)
+        }
+    }
+
+    struct AddressAnswerStatus: Codable, Equatable {
+        var name: String
+        var address: String?
+        /// Почему адреса нет — текстом; `null`, если адрес назван.
+        var failure: String?
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(name, forKey: .name)
+            try c.encode(address, forKey: .address)
+            try c.encode(failure, forKey: .failure)
+        }
     }
 
     struct Phase: Codable, Equatable {
@@ -125,11 +230,16 @@ struct GuardStatus: Codable, Equatable {
         try c.encode(targets, forKey: .targets)
         try c.encode(pauseCeilingSeconds, forKey: .pauseCeilingSeconds)
         try c.encode(updateAvailable, forKey: .updateAvailable)
+        try c.encode(ipServices, forKey: .ipServices)
+        try c.encode(addressCheck, forKey: .addressCheck)
     }
 
     init(version: Int = GuardStatus.currentVersion, pid: Int32, updatedAt: Date, lastProbeAt: Date?,
          phase: Phase, pauseDeadline: Date?, reading: Reading?, outgoing: Outgoing?, vpn: VPN,
-         targets: [Target], pauseCeilingSeconds: Int, updateAvailable: String? = nil) {
+         targets: [Target], pauseCeilingSeconds: Int, updateAvailable: String? = nil,
+         ipServices: [String] = [], addressCheck: AddressCheckStatus? = nil) {
+        self.ipServices = ipServices
+        self.addressCheck = addressCheck
         self.version = version
         self.pid = pid
         self.updatedAt = updatedAt
@@ -158,6 +268,8 @@ struct GuardStatus: Codable, Equatable {
         targets = try c.decode([Target].self, forKey: .targets)
         pauseCeilingSeconds = try c.decode(Int.self, forKey: .pauseCeilingSeconds)
         updateAvailable = try c.decodeIfPresent(String.self, forKey: .updateAvailable)
+        ipServices = try c.decodeIfPresent([String].self, forKey: .ipServices) ?? []
+        addressCheck = try c.decodeIfPresent(AddressCheckStatus.self, forKey: .addressCheck)
     }
 
     // MARK: - Сериализация
@@ -233,6 +345,9 @@ extension GuardStatus {
         var pausedProcesses: [PausedProcess]
         var pauseCeiling: PauseCeiling
         var updateAvailable: String? = nil
+        /// Активные сервисы адреса и последняя проверка адреса.
+        var ipServices: [String] = []
+        var addressCheck: AddressCheckReport? = nil
     }
 
     init(_ inputs: Inputs) {
@@ -270,7 +385,9 @@ extension GuardStatus {
                 )
             },
             pauseCeilingSeconds: inputs.pauseCeiling.rawValue,
-            updateAvailable: inputs.updateAvailable
+            updateAvailable: inputs.updateAvailable,
+            ipServices: inputs.ipServices,
+            addressCheck: inputs.addressCheck.map(AddressCheckStatus.init)
         )
     }
 

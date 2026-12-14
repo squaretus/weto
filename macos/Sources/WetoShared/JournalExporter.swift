@@ -32,7 +32,8 @@ public enum JournalExporter {
                 blockedIPRanges: config.blockedIPRanges.map(\.text),
                 allowedCountries: Array(config.allowedCountries),
                 allowedIPRanges: config.allowedIPRanges.map(\.text),
-                hasIPInfoToken: !settings.ipinfoToken.isEmpty
+                hasIPInfoToken: !settings.ipinfoToken.isEmpty,
+                ipServices: settings.ipServices.map(JournalExport.IPServiceExport.init)
             ),
             events: events,
             checks: checks

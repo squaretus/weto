@@ -21,6 +21,13 @@ final class JournalExportFixtureTests: XCTestCase {
         (object, text) = try makeFullyPopulatedExport()
     }
 
+    /// Файл фикстуры 8-й версии: в нём ключи сервиса адреса и его заголовка.
+    func test_the_fixture_is_the_version_this_runner_understands() {
+        XCTAssertEqual(contract.version, 8)
+        XCTAssertNotNil(contract.ipServiceKeys)
+        XCTAssertNotNil(contract.ipServiceHeaderKeys)
+    }
+
     func test_envelope_matches_the_shared_contract() {
         XCTAssertEqual(object["schemaVersion"] as? Int, contract.schemaVersion)
         assertKeys(of: object, equal: contract.envelopeKeys, at: "конверт")
@@ -92,6 +99,34 @@ final class JournalExportFixtureTests: XCTestCase {
             )
         }
         XCTAssertFalse(text.contains("очень-секретный-токен"))
+        XCTAssertFalse(text.contains("очень-секретный-ключ"), "значение секретного заголовка в файл не попадает")
+    }
+
+    /// Сервисы адреса в настройках выгрузки: имя заголовка законно, значение секретного — нет.
+    func test_address_services_are_exported_with_secret_values_masked() throws {
+        let settings = try XCTUnwrap(object["settings"] as? [String: Any])
+        let services = try XCTUnwrap(settings["ipServices"] as? [[String: Any]])
+        XCTAssertEqual(services.map { $0["name"] as? String }, ["geojs", "api", "plain"])
+
+        let serviceKeys = try XCTUnwrap(contract.ipServiceKeys, "в фикстуре нет ipServiceKeys")
+        let headerKeys = try XCTUnwrap(contract.ipServiceHeaderKeys, "в фикстуре нет ipServiceHeaderKeys")
+        let api = try XCTUnwrap(services.first { $0["name"] as? String == "api" })
+        assertKeys(of: api, equal: serviceKeys, at: "сервис адреса")
+        XCTAssertEqual(api["url"] as? String, "https://ip.example/v1?x=1", "адрес — целиком, с параметрами")
+        XCTAssertEqual(api["jsonField"] as? String, "data.ip")
+
+        // Нет поля — весь ответ и есть адрес: ключ остаётся, значение null (serde печатает так же).
+        let plain = try XCTUnwrap(services.last)
+        assertKeys(of: plain, equal: serviceKeys, at: "сервис адреса без поля")
+        XCTAssertTrue(plain["jsonField"] is NSNull, "jsonField без значения — null, а не пропуск")
+
+        let headers = try XCTUnwrap(api["headers"] as? [[String: Any]])
+        assertKeys(of: headers.first, equal: headerKeys, at: "заголовок")
+        XCTAssertEqual(headers.first?["value"] as? String, "открытое-значение")
+        XCTAssertEqual(headers.last?["name"] as? String, "Authorization")
+        XCTAssertEqual(headers.last?["secret"] as? Bool, true)
+        XCTAssertEqual(headers.last?["value"] as? String, "••••")
+        XCTAssertTrue(contract.checkTriggers.contains(CheckEvent.Trigger.addressChanged.rawValue))
     }
 
     /// Порядок записей одними именами ключей не ловится, а разъехался он именно
@@ -166,6 +201,19 @@ final class JournalExportFixtureTests: XCTestCase {
         settings.allowedCountryCodes = ["KZ"]
         settings.allowedIPRangeTexts = ["176.12.76.0/24"]
         settings.setIPInfoToken("очень-секретный-токен")
+        settings.addIPService(
+            IPService.custom(
+                name: "api", url: "https://ip.example/v1?x=1", jsonField: "data.ip",
+                headers: [
+                    IPServiceHeader(name: "X-Plain", value: "открытое-значение"),
+                    IPServiceHeader(name: "Authorization", secret: true),
+                ]
+            ),
+            secretValues: ["Authorization": "очень-секретный-ключ"]
+        )
+        settings.addIPService(
+            IPService.custom(name: "plain", url: "https://plain.example/ip", jsonField: nil, headers: [])
+        )
 
         let event = KillEvent(
             episodeID: UUID(),
@@ -281,7 +329,12 @@ final class JournalExportFixtureTests: XCTestCase {
     }
 
     private struct Contract: Decodable {
+        /// Версия самого файла фикстуры. Правил его Linux-исполнитель: 8 — с `ipServiceKeys`.
+        let version: Int
         let schemaVersion: Int
+        /// Необязательные, чтобы старая фикстура роняла только свои тесты, а не весь файл.
+        let ipServiceKeys: [String]?
+        let ipServiceHeaderKeys: [String]?
         let envelopeKeys: [String]
         let appKeys: [String]
         let settingsKeys: [String]

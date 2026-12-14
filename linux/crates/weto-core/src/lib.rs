@@ -12,6 +12,7 @@ pub mod episode;
 pub mod geo;
 pub mod guard_machine;
 pub mod ip;
+pub mod ip_service;
 pub mod launcher;
 pub mod network;
 pub mod path_text;

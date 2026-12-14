@@ -236,6 +236,13 @@ public struct GuardMachine: Equatable, Sendable {
                 // Отсчёт остаётся от потери вердикта.
                 phase = .paused(since: since, reason: reason)
                 return .none
+            case .paused(let since, .addressChanged):
+                // Пауза начата сменой адреса («страна не проверена»), а полная проба назвала
+                // не тот адрес, что сервисы адреса: настоящая причина — расхождение, и она
+                // заменяет временную. Прочие «не доказано» причину смены адреса не заменяют:
+                // она остаётся самой точной. Отсчёт — от начала паузы.
+                if case .ipServicesDisagree = reason { phase = .paused(since: since, reason: reason) }
+                return .none
             case .paused, .danger:
                 // Стоим или уже завершили: непроверенность ничего не добавляет,
                 // потолок считает `tick` от начала паузы.

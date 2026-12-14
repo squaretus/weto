@@ -14,6 +14,10 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use weto_config::settings::Settings;
 use weto_core::guard_machine::GuardPhase;
+use weto_core::ip_service::{
+    group_by_address, groups_text, not_answered, AddressCheck, AddressFailure, AddressOutcome,
+    ServiceAnswer,
+};
 use weto_core::network::{OutgoingRoute, VpnAppStatus, VpnTunnelStatus};
 use weto_core::pause_ceiling::{countdown_text, duration_text, PauseCeiling};
 use weto_core::presentation::explanation;
@@ -54,6 +58,102 @@ pub struct StatusFile {
     /// (прежняя охрана) читается как «нечего сказать».
     #[serde(default)]
     pub update_available: Option<String>,
+    /// Имена активных сервисов адреса. Расширение общего формата: файл
+    /// прежней охраны читается как «список неизвестен».
+    #[serde(default)]
+    pub ip_services: Vec<String>,
+    /// Последняя проверка адреса или `null`, пока охрана её не делала.
+    #[serde(default)]
+    pub address_check: Option<AddressCheckStatus>,
+}
+
+/// Исход последней проверки адреса: что назвал каждый сервис и чем кончилось.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressCheckStatus {
+    #[serde(with = "iso8601")]
+    pub checked_at: SystemTime,
+    /// `agreed | disagreed | insufficient`.
+    pub outcome: String,
+    /// Согласованный адрес — только у `agreed`.
+    pub address: Option<String>,
+    pub answers: Vec<AddressAnswerStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddressAnswerStatus {
+    pub name: String,
+    pub address: Option<String>,
+    /// Почему адреса нет — текстом, как его показывает проверка при добавлении.
+    pub failure: Option<String>,
+}
+
+impl AddressCheckStatus {
+    pub fn of(check: &AddressCheck) -> AddressCheckStatus {
+        let (outcome, address) = match check.outcome() {
+            AddressOutcome::Agreed(address) => ("agreed", Some(address)),
+            AddressOutcome::Disagreed(_) => ("disagreed", None),
+            AddressOutcome::Insufficient => ("insufficient", None),
+        };
+        AddressCheckStatus {
+            checked_at: check.checked_at,
+            outcome: outcome.to_string(),
+            address,
+            answers: check
+                .answers
+                .iter()
+                .map(|answer| AddressAnswerStatus {
+                    name: answer.name.clone(),
+                    address: answer.result.clone().ok(),
+                    failure: answer.result.clone().err().map(|f| f.display_text()),
+                })
+                .collect(),
+        }
+    }
+
+    /// Адрес, названный сервисом, — если назвал.
+    pub fn address_of(&self, service: &str) -> Option<&str> {
+        self.answers
+            .iter()
+            .find(|answer| answer.name == service)
+            .and_then(|answer| answer.address.as_deref())
+    }
+
+    /// Одной строкой: согласие — адрес и кто его назвал, расхождение — по адресу
+    /// на группу, недостаточно — кто промолчал.
+    pub fn text(&self) -> String {
+        let named: Vec<ServiceAnswer> = self
+            .answers
+            .iter()
+            .map(|answer| ServiceAnswer {
+                name: answer.name.clone(),
+                result: match &answer.address {
+                    Some(address) => Ok(address.clone()),
+                    None => Err(AddressFailure::NotAnAddress),
+                },
+            })
+            .collect();
+        let silent: Vec<String> = self
+            .answers
+            .iter()
+            .filter(|answer| answer.address.is_none())
+            .map(|answer| answer.name.clone())
+            .collect();
+        let silent_text = (!silent.is_empty())
+            .then(|| format!("{} {}", silent.join(", "), not_answered(silent.len())));
+        match self.outcome.as_str() {
+            "agreed" => {
+                let mut text = groups_text(&group_by_address(&named));
+                if let Some(silent) = silent_text {
+                    text.push_str(&format!("; {silent}"));
+                }
+                text
+            }
+            "disagreed" => groups_text(&group_by_address(&named)),
+            _ => silent_text.unwrap_or_else(|| "сервисы адреса не дали согласия".to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,7 +251,18 @@ pub fn build(
         targets: targets_of(snapshot, settings),
         pause_ceiling_seconds: settings.pause_ceiling().seconds(),
         update_available,
+        ip_services: active_service_names(settings),
+        address_check: snapshot.address_check.as_ref().map(AddressCheckStatus::of),
     }
+}
+
+/// Имена активных сервисов адреса — в порядке списка настроек.
+pub fn active_service_names(settings: &Settings) -> Vec<String> {
+    settings
+        .active_ip_services()
+        .into_iter()
+        .map(|service| service.name)
+        .collect()
 }
 
 /// Чтение: то, на котором стоит фаза, а без него — то, что назвала последняя
@@ -362,6 +473,12 @@ pub fn render(status: &StatusFile, now: SystemTime) -> String {
     }
 
     out.push_str(&render_readout(status));
+    if !status.ip_services.is_empty() {
+        out.push_str(&line("Сервисы", &status.ip_services.join(", ")));
+    }
+    if let Some(check) = &status.address_check {
+        out.push_str(&line("Адрес", &check.text()));
+    }
 
     if status.targets.is_empty() {
         out.push_str(&line("Цели", "не выбраны — охрана ничего не завершает"));
@@ -470,6 +587,7 @@ pub fn render_settings(settings: &Settings, has_token: bool) -> String {
             .join(", ")
     };
     out.push_str(&line("Цели", &targets));
+    out.push_str(&line("Сервисы", &active_service_names(settings).join(", ")));
     out.push_str(&line("Чёрный", &list_text(&settings.blocked_entries())));
     out.push_str(&line("Белый", &list_text(&settings.allowed_entries())));
     out.push_str(&line(

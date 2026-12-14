@@ -47,6 +47,23 @@ pkgutil --expand-full "$PKG" "$WORK/pkg" > /dev/null
 APP_PLIST="$(find "$WORK/pkg" -path '*/Weto.app/Contents/Info.plist' | head -1)"
 [ -n "$APP_PLIST" ] || fail "в payload нет Weto.app/Contents/Info.plist"
 
+# Приложение подписано с hardened runtime: иначе проверка клиента демона по cdhash
+# обходится внедрением библиотеки.
+APP_DIR="$(dirname "$(dirname "$APP_PLIST")")"
+SIGNATURE_INFO="$(codesign -dv --verbose=4 "$APP_DIR" 2>&1)"
+grep -q 'flags=0x[0-9a-f]*(.*runtime' <<< "$SIGNATURE_INFO" \
+    || fail "Weto.app в пакете подписан без hardened runtime"
+
+# С hardened runtime Apple Events приложения без entitlement отклоняются (-1743), а возврат
+# цели в Terminal.app и iTerm2 идёт через `osascript`: без ключа кнопка и автоматический `fg`
+# молча ничего не делают. `get-task-allow` в релизной подписи недопустим: он разрешает
+# отладчику подключаться к процессу и снимает защиту, ради которой включён runtime.
+ENTITLEMENTS="$(codesign -d --entitlements - --xml "$APP_DIR" 2>/dev/null || true)"
+grep -q '<key>com.apple.security.automation.apple-events</key>' <<< "$ENTITLEMENTS" \
+    || fail "в подписи Weto.app нет entitlement com.apple.security.automation.apple-events"
+grep -q 'get-task-allow' <<< "$ENTITLEMENTS" \
+    && fail "в подписи Weto.app есть get-task-allow — отладчик подключился бы к релизному процессу"
+
 BUNDLED_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PLIST")"
 [ "$BUNDLED_VERSION" = "$VERSION" ] \
     || fail "в бандле версия $BUNDLED_VERSION, а собирали $VERSION"

@@ -11,6 +11,13 @@ application state — they take values and closures, never view models.
 - `macos/Sources/WetoDesign/Tokens/WetoTokens.swift` — `Color(hex:)`, `WetoColor`, `WetoTokens`, `StatusTone`
 - `macos/Sources/WetoDesign/Components/WetoCard.swift` — `WetoCard`, `WetoRow`, `WetoDivider`, `WetoPanel`
 - `macos/Sources/WetoDesign/Components/WetoControls.swift` — segmented control, button/field styles, `WetoMenuButton`, `StatusShield`
+- `macos/Sources/WetoDesign/Components/WetoFormControls.swift` — the form pieces of the address
+  services card: `WetoTextLinkButtonStyle` (a secondary action inside a form, `violet`, label
+  type — «Добавить заголовок»), `WetoIconToggle(isOn:offSymbol:onSymbol:label:)` (backgroundless
+  icon switch, `faint` off / `violet` on; the label is mandatory — it is the accessibility label
+  and the help), `WetoNote(_:tone:)` (one line of output in the tone's colour — the text says the
+  same, colour is never the only carrier), `WetoResponseBlock(text:highlight:)` (monospaced raw
+  answer on `sunk`, `maxHeight` 120 then scroll, the first occurrence of the address highlighted)
 - `macos/Sources/WetoDesign/Components/WetoBanner.swift`
 - `macos/Sources/WetoDesign/Components/WetoProcessPill.swift`
 - `macos/Sources/WetoDesign/Components/WetoPauseBadge.swift` — the amber countdown capsule for a
@@ -27,7 +34,7 @@ application state — they take values and closures, never view models.
 - `macos/Sources/WetoDesign/Resources/cli-claude.svg`, `macos/Sources/WetoDesign/Resources/cli-codex.png`
 - Tests: `macos/Tests/WetoDesignTests/DesignResourcesTests.swift`, `MenuBarImageRendererTests.swift`,
   `WetoPauseBadgeTests.swift` (countdown rounding and the minutes format), `WetoPillButtonStyleTests.swift`
-  (`.controlSize(.small)` metrics)
+  (`.controlSize(.small)` metrics), `WetoResponseBlockTests.swift` (`highlightRange`)
 
 ## Entry points
 - `WetoTokens.<token>` — palette (`shell`/`card`/`sunk`/`line`/`sunkLine`/`ink`/`dim`/`faint`/
@@ -42,6 +49,8 @@ application state — they take values and closures, never view models.
   `.small`); the compact size is a dedicated token, not a scaled-down default; на экранах он сейчас не используется,
   `WetoTileButtonStyle()`,
   `WetoIconButtonStyle()`, `WetoFieldStyle()`, `WetoMenuButton(_ title:items:)`
+- `WetoTextLinkButtonStyle()`, `WetoIconToggle(isOn:offSymbol:onSymbol:label:)`,
+  `WetoNote(_:tone:)`, `WetoResponseBlock(text:highlight:)`, `WetoResponseBlock.highlightRange(of:in:)`
 - `StatusShield(tone:)`, `WetoBanner(tone:systemImage:text:trailing:)`,
   `WetoProcessPill(icon:title:isCommandLine:childCount:)`,
   `WetoPauseBadge(deadline:now:)`, `WetoPauseBadge.countdown(until:at:)`,

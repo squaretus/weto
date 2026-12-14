@@ -69,22 +69,25 @@ impl KillReporting for PrintingReporter {
 }
 
 fn build_controller(paths: &Paths) -> Arc<GuardController> {
-    Arc::new(GuardController::new(
-        Box::new(KernelNetworkReader::new()),
-        Box::new(HttpGeoProbe::new(
-            GeoEndpoints::default(),
-            Box::new(RouteNetworkPath),
-        )),
-        Box::new(FileSecretStore::new(paths.token_file())),
-        Box::new(FileSettings(paths.settings_file())),
-        ProcessEnforcer::new(
-            Box::new(ProcRegistry::new()),
-            Box::new(ProcessSignaler::new()),
-            paths.stopped_file(),
-        ),
-        Box::new(PrintingReporter),
-        Box::new(SilentChecks),
-    ))
+    Arc::new(
+        GuardController::new(
+            Box::new(KernelNetworkReader::new()),
+            Box::new(HttpGeoProbe::new(
+                GeoEndpoints::default(),
+                Box::new(RouteNetworkPath),
+            )),
+            Box::new(FileSecretStore::new(paths.token_file())),
+            Box::new(FileSettings(paths.settings_file())),
+            ProcessEnforcer::new(
+                Box::new(ProcRegistry::new()),
+                Box::new(ProcessSignaler::new()),
+                paths.stopped_file(),
+            ),
+            Box::new(PrintingReporter),
+            Box::new(SilentChecks),
+        )
+        .with_ip_checker(Box::new(weto_guard::runtime::system_ip_checker(paths))),
+    )
 }
 
 fn main() {

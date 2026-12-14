@@ -11,15 +11,21 @@ use std::time::Duration;
 use weto_config::checks::CheckLog;
 use weto_config::export::JournalExport;
 use weto_config::journal::{episodes, visible_limit_caption, Journal, VISIBLE_LIMIT};
-use weto_config::settings::{validate_tunnel_name, GeoListKind, Settings, Target};
+use weto_config::settings::{validate_tunnel_name, GeoListKind, IpServiceError, Settings, Target};
+use weto_core::diagnostics::GeoServiceTrace;
 use weto_core::geo::GeoOutcome;
+use weto_core::ip_service::{
+    answer_from_reply, consent_text, test_verdict, AddressOutcome, IpService, IpServiceHeader,
+    ServiceReply, TestVerdict,
+};
 use weto_core::network::{tunnel_status, VpnAppStatus, VpnTunnelStatus};
 use weto_core::pause_ceiling::{duration_text, PauseCeiling};
-use weto_core::policy::{decide, GuardDecision, GuardSignals};
+use weto_core::policy::{decide, decide_local, GuardDecision, GuardSignals, UnprovenReason};
 use weto_core::presentation::target_description;
 use weto_core::process::pids;
 use weto_guard::rules::RuleCache;
 use weto_guard::runtime::os_version;
+use weto_sys::header_secrets::HeaderSecretStore;
 use weto_sys::secret_store::{FileSecretStore, SecretStoring};
 use weto_sys::target_resolver::{
     locate_target, locate_with_launch_paths, resolve_launch_entry, settings_target,
@@ -27,7 +33,7 @@ use weto_sys::target_resolver::{
 };
 use weto_update::version::Version;
 
-use crate::args::VpnKind;
+use crate::args::{NewIpService, VpnKind};
 use crate::context::Context;
 use crate::service::{self, Scope};
 use crate::status::{self, StatusFile};
@@ -637,6 +643,309 @@ pub fn token_show(ctx: &Context, io: &mut Io) -> i32 {
     OK
 }
 
+// --- сервисы адреса ----------------------------------------------------------
+
+/// Значения секретных заголовков — `0600` рядом с токеном, правило каталога то же.
+fn header_secrets(ctx: &Context) -> HeaderSecretStore {
+    let file = ctx.paths.ip_service_secrets_file();
+    HeaderSecretStore::new(Box::new(if ctx.identity.is_root {
+        FileSecretStore::in_shared_directory(file)
+    } else {
+        FileSecretStore::new(file)
+    }))
+}
+
+/// Опорный адрес проверки: адрес запомненного чтения работающей охраны, а без неё —
+/// согласованный адрес действующих сервисов. Опоры нет — `None`: сравнивать не с чем.
+fn reference_address(ctx: &Context, settings: &Settings) -> Option<String> {
+    if let Some(reading) = running_status(ctx).and_then(|status| status.reading) {
+        return Some(reading.ip);
+    }
+    match ctx.ip.check(&settings.active_ip_services()).outcome() {
+        AddressOutcome::Agreed(address) => Some(address),
+        _ => None,
+    }
+}
+
+/// Строка со стандартного ввода без эха на терминале: значение — секрет, и вводимое
+/// не должно остаться ни на экране, ни в истории терминала.
+fn read_secret_line(ctx: &Context, io: &mut Io, header: &str) -> Result<String, String> {
+    let missing =
+        || format!("нет значения заголовка {header}: передайте его строкой на стандартном вводе");
+    let hidden = ctx.stdin_is_tty.then(EchoOff::new).flatten();
+    if ctx.stdin_is_tty {
+        let _ = write!(io.err, "Значение заголовка {header}: ");
+        let _ = io.err.flush();
+    }
+    let mut line = String::new();
+    let read = io.input.read_line(&mut line);
+    drop(hidden);
+    if ctx.stdin_is_tty {
+        // Без эха нажатие Enter не переводит строку: делаем это сами.
+        let _ = writeln!(io.err);
+    }
+    match read {
+        Ok(0) => Err(missing()),
+        Ok(_) => {
+            let value = line.trim_end_matches(['\r', '\n']).to_string();
+            if value.is_empty() {
+                Err(missing())
+            } else {
+                Ok(value)
+            }
+        }
+        Err(error) => Err(format!("не прочитать значение заголовка {header}: {error}")),
+    }
+}
+
+/// Эхо терминала выключено, пока жив охранник; возвращается при выходе из области.
+struct EchoOff {
+    original: libc::termios,
+}
+
+impl EchoOff {
+    fn new() -> Option<EchoOff> {
+        // SAFETY: tcgetattr/tcsetattr только читают и пишут структуру termios
+        // дескриптора 0; нулевая структура — допустимое начальное значение.
+        unsafe {
+            let mut original: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(0, &mut original) != 0 {
+                return None;
+            }
+            let mut quiet = original;
+            quiet.c_lflag &= !libc::ECHO;
+            if libc::tcsetattr(0, libc::TCSANOW, &quiet) != 0 {
+                return None;
+            }
+            Some(EchoOff { original })
+        }
+    }
+}
+
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        // SAFETY: возвращаем ровно те флаги, что прочли в `new`.
+        unsafe {
+            libc::tcsetattr(0, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+/// Ответ сервиса так, как его видно пользователю: код и время, тело, вывод проверки.
+fn show_service_check(
+    io: &mut Io,
+    service: &IpService,
+    reply: &ServiceReply,
+    reference: Option<&str>,
+) -> TestVerdict {
+    match reply.status {
+        Some(code) => say!(io.out, "Ответ: {code} за {} мс", reply.milliseconds),
+        None => say!(
+            io.out,
+            "Ответа нет: {} ({} мс)",
+            reply.failure.as_deref().unwrap_or("запрос не дошёл"),
+            reply.milliseconds
+        ),
+    }
+    if let Some(body) = reply.body.as_deref().filter(|body| !body.trim().is_empty()) {
+        say!(io.out, "Тело: {}", GeoServiceTrace::trimmed(body.trim()));
+    }
+    let verdict = test_verdict(&answer_from_reply(service.field(), reply), reference);
+    say!(io.out, "{}", verdict.text);
+    verdict
+}
+
+/// Сохранённая запись тоже правится мимо ревизии: список сервисов решения политики
+/// не меняет, вердикт он не обесценивает.
+fn ip_service_edit<T>(
+    ctx: &Context,
+    io: &mut Io,
+    change: impl FnOnce(&mut Settings) -> Result<T, IpServiceError>,
+) -> Result<T, i32> {
+    let result = store(ctx).edit_untracked(|settings| {
+        change(settings).map_err(|error| {
+            let code = match error {
+                IpServiceError::EmptyName | IpServiceError::InvalidUrl => USAGE,
+                _ => FAILURE,
+            };
+            (error.to_string(), code)
+        })
+    });
+    apply(io, result)
+}
+
+pub fn ip_service_list(ctx: &Context, io: &mut Io) -> i32 {
+    let Some(settings) = load(ctx, io) else {
+        return FAILURE;
+    };
+    let last = running_status(ctx).and_then(|status| status.address_check);
+    let name_width = settings
+        .ip_services
+        .iter()
+        .map(|service| service.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    for service in &settings.ip_services {
+        let state = if service.enabled {
+            "вкл "
+        } else {
+            "выкл"
+        };
+        let pad = " ".repeat(name_width - service.name.chars().count());
+        let mut line = format!("{state}  {}{pad}  {}", service.name, service.url);
+        match service.field() {
+            Some(field) => line.push_str(&format!("  поле {field}")),
+            None => line.push_str("  весь ответ"),
+        }
+        if let Some(address) = last
+            .as_ref()
+            .and_then(|check| check.address_of(&service.name))
+        {
+            line.push_str(&format!("  {address}"));
+        }
+        if !service.headers.is_empty() {
+            line.push_str(&format!("  заголовков: {}", service.headers.len()));
+        }
+        say!(io.out, "{line}");
+    }
+    say!(
+        io.out,
+        "Согласие: {}",
+        consent_text(settings.active_ip_services().len())
+    );
+    OK
+}
+
+pub fn ip_service_add(ctx: &Context, io: &mut Io, new: NewIpService) -> i32 {
+    let Some(settings) = load(ctx, io) else {
+        return FAILURE;
+    };
+    let mut headers: Vec<IpServiceHeader> = new
+        .headers
+        .iter()
+        .map(|(name, value)| IpServiceHeader {
+            name: name.clone(),
+            value: Some(value.clone()),
+            secret: false,
+        })
+        .collect();
+    headers.extend(new.secret_headers.iter().map(|name| IpServiceHeader {
+        name: name.clone(),
+        value: None,
+        secret: true,
+    }));
+    let service = IpService {
+        id: String::new(),
+        name: new.name.trim().to_string(),
+        url: new.url.trim().to_string(),
+        json_field: new.field.clone().filter(|field| !field.trim().is_empty()),
+        headers,
+        enabled: true,
+        builtin: false,
+    };
+
+    // Имя, адрес и дубль — до любого запроса: сеть ради заведомого отказа не нужна.
+    if let Err(error) = settings.clone().add_ip_service(service.clone()) {
+        say!(io.err, "{error}");
+        return match error {
+            IpServiceError::EmptyName | IpServiceError::InvalidUrl => USAGE,
+            _ => FAILURE,
+        };
+    }
+
+    let mut values = std::collections::BTreeMap::new();
+    for header in &new.secret_headers {
+        match read_secret_line(ctx, io, header) {
+            Ok(value) => {
+                values.insert(header.clone(), value);
+            }
+            Err(text) => {
+                say!(io.err, "{text}");
+                return USAGE;
+            }
+        }
+    }
+
+    let reply = ctx.ip.fetch(&service, Some(&values));
+    let reference = reference_address(ctx, &settings);
+    let verdict = show_service_check(io, &service, &reply, reference.as_deref());
+    if !verdict.saveable {
+        say!(io.err, "Сервис не добавлен.");
+        return FAILURE;
+    }
+
+    let id = match ip_service_edit(ctx, io, |settings| settings.add_ip_service(service.clone())) {
+        Ok(id) => id,
+        Err(code) => return code,
+    };
+    if !values.is_empty() {
+        if let Err(error) = header_secrets(ctx).put(&id, values) {
+            // Сервис без своих секретов отвечал бы отказом на каждой проверке.
+            let _ = ip_service_edit(ctx, io, |settings| settings.remove_ip_service(&id));
+            say!(io.err, "{error}");
+            say!(io.err, "Сервис не добавлен.");
+            return FAILURE;
+        }
+    }
+    say!(io.out, "Сервис {} добавлен и включён.", service.name);
+    OK
+}
+
+pub fn ip_service_test(ctx: &Context, io: &mut Io, name: &str) -> i32 {
+    let Some(settings) = load(ctx, io) else {
+        return FAILURE;
+    };
+    let Some(service) = settings.ip_service(name.trim()) else {
+        say!(io.err, "{}", IpServiceError::Unknown);
+        return FAILURE;
+    };
+    let secrets = header_secrets(ctx).values_of(&service.id);
+    let reply = ctx.ip.fetch(service, Some(&secrets));
+    let reference = reference_address(ctx, &settings);
+    if show_service_check(io, service, &reply, reference.as_deref()).saveable {
+        OK
+    } else {
+        FAILURE
+    }
+}
+
+pub fn ip_service_enable(ctx: &Context, io: &mut Io, name: &str, enabled: bool) -> i32 {
+    let name = name.trim().to_string();
+    let shown = match ip_service_edit(ctx, io, |settings| {
+        settings.set_ip_service_enabled(&name, enabled)?;
+        Ok(settings
+            .ip_service(&name)
+            .map_or(name.clone(), |service| service.name.clone()))
+    }) {
+        Ok(shown) => shown,
+        Err(code) => return code,
+    };
+    say!(
+        io.out,
+        "Сервис {shown} {}",
+        if enabled {
+            "включён"
+        } else {
+            "выключен"
+        }
+    );
+    OK
+}
+
+pub fn ip_service_remove(ctx: &Context, io: &mut Io, name: &str) -> i32 {
+    let name = name.trim().to_string();
+    let removed = match ip_service_edit(ctx, io, |settings| settings.remove_ip_service(&name)) {
+        Ok(removed) => removed,
+        Err(code) => return code,
+    };
+    if let Err(error) = header_secrets(ctx).forget(&removed.id) {
+        say!(io.err, "секреты сервиса не стёрлись: {error}");
+        return FAILURE;
+    }
+    say!(io.out, "Сервис {} удалён.", removed.name);
+    OK
+}
+
 // --- статус и проверка -----------------------------------------------------
 
 /// Статус работающей охраны — `None`, если она не запущена.
@@ -756,16 +1065,36 @@ fn check_once(ctx: &Context, io: &mut Io) -> i32 {
             }
         };
     let tunnel = tunnel_status(settings.vpn_tunnel.as_deref(), &network);
-    let token = secrets(ctx).load().ok().flatten();
-    let report = ctx.geo.probe(token.as_deref());
-    let outcome = report.outcome();
-    let decision = decide(&GuardSignals {
-        is_enabled: settings.is_enabled,
-        vpn,
-        tunnel: tunnel.clone(),
-        geo: outcome.clone(),
-        config: settings.guard_config(),
-    });
+
+    // Как у охраны: сперва сервисы адреса. Запомненного чтения тут нет, поэтому
+    // страну спрашивает ipinfo, если сервисы согласились или их ответов мало;
+    // при расхождении страны спрашивать нечего — какой адрес наш, неизвестно.
+    let address = ctx.ip.check(&settings.active_ip_services());
+    let config = settings.guard_config();
+    let (report, outcome, decision) = match address.outcome() {
+        AddressOutcome::Disagreed(groups) => {
+            // Локальные улики идут впереди: закрытый VPN-клиент или упавший туннель —
+            // доказательство, что бы ни назвали сервисы. Подменять решение можно,
+            // только если политика сама дала бы «не доказано».
+            let decision = decide_local(settings.is_enabled, vpn, &tunnel, &config).unwrap_or(
+                GuardDecision::Unproven(UnprovenReason::IpServicesDisagree { groups }),
+            );
+            (None, None, decision)
+        }
+        AddressOutcome::Agreed(_) | AddressOutcome::Insufficient => {
+            let token = secrets(ctx).load().ok().flatten();
+            let report = ctx.geo.probe(token.as_deref());
+            let outcome = report.outcome();
+            let decision = decide(&GuardSignals {
+                is_enabled: settings.is_enabled,
+                vpn,
+                tunnel: tunnel.clone(),
+                geo: outcome.clone(),
+                config,
+            });
+            (Some(report), Some(outcome), decision)
+        }
+    };
 
     say!(io.out, "{}", status::NOT_RUNNING_TEXT);
     say!(io.out, "Проверка в этом процессе — цели не трогаются:");
@@ -787,7 +1116,7 @@ fn check_once(ctx: &Context, io: &mut Io) -> i32 {
         version: status::VERSION,
         pid: 0,
         updated_at: ctx.clock.now(),
-        last_probe_at: Some(report.checked_at),
+        last_probe_at: Some(report.as_ref().map_or(address.checked_at, |r| r.checked_at)),
         phase: status::PhaseStatus {
             kind: String::new(),
             title: String::new(),
@@ -796,27 +1125,35 @@ fn check_once(ctx: &Context, io: &mut Io) -> i32 {
         },
         pause_deadline: None,
         reading: match &outcome {
-            GeoOutcome::Resolved(reading) => Some(status::ReadingStatus {
+            Some(GeoOutcome::Resolved(reading)) => Some(status::ReadingStatus {
                 ip: reading.ip.clone(),
                 country: Some(reading.primary_country.clone()),
                 confirmed_country: reading.confirmed_country.clone(),
                 confirm_source: reading.confirm_source.map(|s| s.name().to_string()),
             }),
-            _ => report.ip.clone().map(|ip| status::ReadingStatus {
-                ip,
-                country: None,
-                confirmed_country: None,
-                confirm_source: None,
-            }),
+            _ => report
+                .as_ref()
+                .and_then(|r| r.ip.clone())
+                .map(|ip| status::ReadingStatus {
+                    ip,
+                    country: None,
+                    confirmed_country: None,
+                    confirm_source: None,
+                }),
         },
         outgoing: network.outgoing.clone(),
         vpn: status::vpn_for(&settings, Some(vpn), Some(tunnel)),
         targets: Vec::new(),
         pause_ceiling_seconds: settings.pause_ceiling().seconds(),
         update_available: None,
+        ip_services: status::active_service_names(&settings),
+        address_check: Some(status::AddressCheckStatus::of(&address)),
     };
     say!(io.out, "{}", status_line("Вердикт", &verdict));
     let _ = write!(io.out, "{}", status::render_readout(&preview));
+    if let Some(check) = &preview.address_check {
+        say!(io.out, "{}", status_line("Адрес", &check.text()));
+    }
     NOT_RUNNING
 }
 
@@ -936,6 +1273,15 @@ pub fn service_install(ctx: &Context, io: &mut Io) -> i32 {
             return FAILURE;
         }
     };
+    let scope = scope(ctx);
+    // Системная служба — это root, запускающий файл: если его или каталог над
+    // ним может подменить не-root, установка выдаёт root-права тому, кто подменит.
+    if scope.system {
+        if let Some(path) = ctx.binary.untrusted_for_root(&executable) {
+            say!(io.err, "{}", service::untrusted_binary_text(&path));
+            return FAILURE;
+        }
+    }
     if service::is_build_output(&executable) {
         say!(
             io.err,
@@ -944,7 +1290,6 @@ pub fn service_install(ctx: &Context, io: &mut Io) -> i32 {
             executable.display()
         );
     }
-    let scope = scope(ctx);
     if let Some(dir) = scope.unit_path.parent() {
         if let Err(error) = std::fs::create_dir_all(dir) {
             say!(io.err, "не создать {}: {error}", dir.display());
@@ -1150,7 +1495,7 @@ pub fn update_install(ctx: &Context, io: &mut Io) -> i32 {
             return FAILURE;
         }
     };
-    let binary = match update::download_verified(ctx.releases.as_ref(), &latest) {
+    let binary = match update::download_verified(ctx.releases.as_ref(), &latest, &ctx.release_key) {
         Ok(binary) => binary,
         Err(error) => {
             say!(io.err, "{error}");

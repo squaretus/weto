@@ -7,8 +7,10 @@ import UpdateKitXPC
 public struct HelperUpdateInstaller: UpdateInstalling, HelperUninstalling {
 
     private let client: UpdaterXPCClient
+    private let configuration: UpdateFeedConfiguration
 
     public init(configuration: UpdateFeedConfiguration) {
+        self.configuration = configuration
         self.client = UpdaterXPCClient(machServiceName: configuration.machServiceName)
     }
 
@@ -42,7 +44,17 @@ public struct HelperUpdateInstaller: UpdateInstalling, HelperUninstalling {
         }
     }
 
-    public func uninstallHelper(completion: @escaping @Sendable (String?) -> Void) {
+    public func authorizeUninstall() -> Result<UninstallAuthorization, UninstallAuthorizationFailure> {
+        UninstallAuthorization.request(
+            right: configuration.uninstallRightName,
+            prompt: "\(configuration.appDisplayName): удаление приложения и службы обновления"
+        )
+    }
+
+    public func uninstallHelper(
+        authorization: UninstallAuthorization,
+        completion: @escaping @Sendable (String?) -> Void
+    ) {
         let answered = AnsweredOnce<String?>(completion)
 
         // Демона может не быть вовсе — это не ошибка удаления.
@@ -50,7 +62,11 @@ public struct HelperUpdateInstaller: UpdateInstalling, HelperUninstalling {
             answered.finish(nil)
             return
         }
-        helper.uninstallHelper { failure in answered.finish(failure) }
+        // Ссылка держится в замыкании до ответа демона: освобождённая раньше,
+        // она обесценила бы внешнюю форму, которую демон как раз проверяет.
+        helper.uninstallHelper(authorization: authorization.externalForm) { failure in
+            withExtendedLifetime(authorization) { answered.finish(failure) }
+        }
     }
 }
 

@@ -172,6 +172,8 @@ fn system_status(pid: i32) -> StatusFile {
         targets: Vec::new(),
         pause_ceiling_seconds: 60,
         update_available: None,
+        ip_services: vec!["geojs".to_string()],
+        address_check: None,
     }
 }
 

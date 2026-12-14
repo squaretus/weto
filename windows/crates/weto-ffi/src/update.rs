@@ -15,9 +15,12 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use weto_update::dialog::{release_page, UpdateDialogModel};
-use weto_update::installer::{download, is_trusted_url};
+use weto_update::installer::{
+    download, is_trusted_url, names_the_asset, signed_checksum, verify_downloaded,
+};
 use weto_update::policy::RemindInterval;
 use weto_update::progress::{UpdatePhase, UpdateProgress};
+use weto_update::signature::{release_public_key, windows_setup_name};
 use weto_update::strings::UpdateStrings;
 use weto_update::updates::{footer_hint, footer_shows_update, Progress, UpdateInstalling, Updates};
 use weto_update::version::Version;
@@ -78,11 +81,14 @@ pub const HOLD_POLL: Duration = Duration::from_secs(1);
 /// версию и поднимает её сам.
 pub struct SetupInstaller {
     cache_dir: PathBuf,
-    suffix: String,
+    arch: String,
     progress: Arc<AtomicU64>,
     launch: Launch,
     hold: Hold,
     hold_poll: Duration,
+    /// Ключ проверки подписи релиза; подменяется только в тестах.
+    release_key: Vec<u8>,
+    any_host: bool,
 }
 
 impl SetupInstaller {
@@ -98,12 +104,21 @@ impl SetupInstaller {
     pub fn with_launch(cache_dir: PathBuf, arch: &str, launch: Launch) -> SetupInstaller {
         SetupInstaller {
             cache_dir,
-            suffix: asset_suffix(arch),
+            arch: arch.to_string(),
             progress: Arc::new(AtomicU64::new(0)),
             launch,
             hold: Box::new(|| false),
             hold_poll: HOLD_POLL,
+            release_key: release_public_key(),
+            any_host: false,
         }
+    }
+
+    /// Только для тестов: сервер тестов — localhost и подписывает своим ключом.
+    pub fn trusting_any_host_with_key_for_tests(mut self, key: Vec<u8>) -> SetupInstaller {
+        self.release_key = key;
+        self.any_host = true;
+        self
     }
 
     pub fn holding(mut self, hold: Hold, poll: Duration) -> SetupInstaller {
@@ -134,18 +149,29 @@ impl UpdateInstalling for SetupInstaller {
         // установщик — до всякого запроса, как у архива Linux. Строже архива:
         // установщик запускается сам, поэтому и только ассет релиза своего
         // репозитория (`browser_download_url` всегда такой), а не любого
-        // репозитория на github.com.
+        // репозитория на github.com. Имя — ровно то, что строится из версии:
+        // старый подписанный установщик за новый не выдать.
+        let name = windows_setup_name(version, &self.arch);
         let release_asset = format!("https://github.com/{REPOSITORY}/releases/download/");
-        if !url.starts_with(&release_asset) || !is_trusted_url(url, &self.suffix) {
+        let trusted = self.any_host
+            || (url.starts_with(&release_asset) && is_trusted_url(url, &asset_suffix(&self.arch)));
+        if !trusted || !names_the_asset(url, &name) {
             return Err(format!("недоверенный источник: {url}"));
         }
         std::fs::create_dir_all(&self.cache_dir)
             .map_err(|e| format!("скачивание не удалось: {e}"))?;
         let setup = self.cache_dir.join(format!("weto-{version}-setup.exe"));
         self.progress.store(0, Ordering::Relaxed);
+        // Подпись — до загрузки, а сумма — до запуска: установщик исполняется
+        // сразу, и непроверенный файл запускать нельзя.
+        let expected = signed_checksum(url, &name, &self.release_key).map_err(|e| e.to_string())?;
         if let Err(error) = download(url, &setup, Some(&self.progress)) {
             let _ = std::fs::remove_file(&setup);
             return Err(format!("скачивание не удалось: {error}"));
+        }
+        if let Err(error) = verify_downloaded(&setup, &name, &expected) {
+            let _ = std::fs::remove_file(&setup);
+            return Err(error.to_string());
         }
         // Файл остаётся в кэше: установщик ещё работает с него, когда
         // приложения уже нет. Следующая загрузка перезапишет его.
@@ -521,6 +547,183 @@ mod tests {
             launched.load(Ordering::SeqCst),
             "после паузы установщик не запущен"
         );
+    }
+
+    // --- подпись релиза: сервер тестов — localhost, ключ — свой ---------------------
+
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use weto_update::signature::sha256_hex;
+
+    /// Отдаёт файлы каталога по имени; чего нет — 404.
+    fn serve(directory: PathBuf) -> u16 {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                if reader.read_line(&mut request).is_err() {
+                    continue;
+                }
+                let mut header = String::new();
+                while reader
+                    .read_line(&mut header)
+                    .map(|n| n > 0)
+                    .unwrap_or(false)
+                {
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    header.clear();
+                }
+                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let mut stream = stream;
+                match std::fs::read(directory.join(path.trim_start_matches('/'))) {
+                    Ok(bytes) => {
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&bytes);
+                    }
+                    Err(_) => {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                }
+            }
+        });
+        port
+    }
+
+    fn keys(seed: u8) -> Ed25519KeyPair {
+        Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
+    }
+
+    const SETUP: &str = "weto-1.2.0-x86_64-windows-setup.exe";
+
+    /// Релиз на «сервере»: установщик, список сумм и подпись. Возвращает адрес установщика.
+    fn signed_setup(served: &std::path::Path) -> (String, Vec<u8>) {
+        std::fs::write(served.join(SETUP), b"MZ setup").unwrap();
+        let sums = format!("{}  {SETUP}\n", sha256_hex(b"MZ setup"));
+        std::fs::write(served.join("SHA256SUMS"), &sums).unwrap();
+        std::fs::write(
+            served.join("SHA256SUMS.sig"),
+            keys(7).sign(sums.as_bytes()).as_ref(),
+        )
+        .unwrap();
+        let port = serve(served.to_path_buf());
+        (
+            format!("http://127.0.0.1:{port}/{SETUP}"),
+            keys(7).public_key().as_ref().to_vec(),
+        )
+    }
+
+    /// Установщик с запуском, который записывает, что его вызвали.
+    fn recording_installer(
+        cache: &std::path::Path,
+        key: Vec<u8>,
+    ) -> (SetupInstaller, Arc<Mutex<Vec<PathBuf>>>) {
+        let launched = Arc::new(Mutex::new(Vec::new()));
+        let seen = launched.clone();
+        let installer = SetupInstaller::with_launch(
+            cache.to_path_buf(),
+            "x86_64",
+            Box::new(move |path, _| {
+                seen.lock().unwrap().push(path.to_path_buf());
+                Ok(())
+            }),
+        )
+        .trusting_any_host_with_key_for_tests(key);
+        (installer, launched)
+    }
+
+    #[test]
+    fn a_signed_setup_is_launched() {
+        let (root, served) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (url, key) = signed_setup(served.path());
+        let (installer, launched) = recording_installer(root.path(), key);
+
+        installer
+            .install(&Version::parse("1.2.0").unwrap(), &url)
+            .unwrap();
+
+        assert_eq!(launched.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_unsigned_setup_is_not_downloaded_or_launched() {
+        let (root, served) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (url, key) = signed_setup(served.path());
+        std::fs::remove_file(served.path().join("SHA256SUMS.sig")).unwrap();
+        let (installer, launched) = recording_installer(root.path(), key);
+
+        let error = installer
+            .install(&Version::parse("1.2.0").unwrap(), &url)
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            "Обновление не прошло проверку подписи: релиз не подписан"
+        );
+        assert!(launched.lock().unwrap().is_empty());
+        assert!(!root.path().join("weto-1.2.0-setup.exe").exists());
+    }
+
+    #[test]
+    fn a_setup_signed_by_another_key_is_not_launched() {
+        let (root, served) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (url, _) = signed_setup(served.path());
+        let (installer, launched) =
+            recording_installer(root.path(), keys(8).public_key().as_ref().to_vec());
+
+        let error = installer
+            .install(&Version::parse("1.2.0").unwrap(), &url)
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            "Обновление не прошло проверку подписи: подпись не совпала"
+        );
+        assert!(launched.lock().unwrap().is_empty());
+    }
+
+    /// Подменённый установщик: подпись верна, а файл — другой. Не запускается и стирается.
+    #[test]
+    fn a_setup_that_differs_from_the_signed_sum_is_deleted_and_not_launched() {
+        let (root, served) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (url, key) = signed_setup(served.path());
+        std::fs::write(served.path().join(SETUP), b"MZ evil").unwrap();
+        let (installer, launched) = recording_installer(root.path(), key);
+
+        let error = installer
+            .install(&Version::parse("1.2.0").unwrap(), &url)
+            .unwrap_err();
+
+        assert_eq!(
+            error,
+            format!("Обновление не прошло проверку подписи: контрольная сумма {SETUP} не совпала")
+        );
+        assert!(launched.lock().unwrap().is_empty());
+        assert!(!root.path().join("weto-1.2.0-setup.exe").exists());
+    }
+
+    /// Установщик другой версии, пусть и подписанный, за эту не выдать.
+    #[test]
+    fn a_setup_named_for_another_version_is_refused() {
+        let (root, served) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (url, key) = signed_setup(served.path());
+        let (installer, launched) = recording_installer(root.path(), key);
+
+        let error = installer
+            .install(&Version::parse("1.3.0").unwrap(), &url)
+            .unwrap_err();
+
+        assert!(error.starts_with("недоверенный источник"), "{error}");
+        assert!(launched.lock().unwrap().is_empty());
     }
 
     #[test]

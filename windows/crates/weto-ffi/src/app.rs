@@ -19,6 +19,8 @@ use weto_guard::enforcer::ProcessEnforcer;
 use weto_guard::runtime::{spawn_guard, CheckWriter, JournalWriter};
 use weto_guard::shared_settings::{SettingsSource, SharedSettings};
 use weto_sys::geo_probe::{GeoEndpoints, HttpGeoProbe, RouteNetworkPath};
+use weto_sys::header_secrets::HeaderSecretStore;
+use weto_sys::ip_check::HttpIpChecker;
 use weto_sys::network_snapshot::{KernelNetworkReader, KernelRouteProbe};
 use weto_sys::notifications::KillNotifying;
 use weto_sys::secret_store::SecretStoring;
@@ -29,7 +31,7 @@ use weto_sys_windows::interfaces::AdapterInterfaces;
 use weto_sys_windows::network_events::IpHelperEventSource;
 use weto_sys_windows::process_registry::NtProcessRegistry;
 use weto_sys_windows::process_signaler::WindowsProcessSignaler;
-use weto_sys_windows::secret_store::{CredentialStore, IPINFO_TARGET};
+use weto_sys_windows::secret_store::{CredentialStore, IPINFO_TARGET, IP_SERVICE_SECRETS_TARGET};
 use weto_sys_windows::target_resolver::{settings_target_now, WindowsTargetResolver};
 
 use weto_update::checker::ReleaseChecker;
@@ -37,6 +39,7 @@ use weto_update::scheduler::{ReleaseLooking, UpdateScheduler};
 use weto_update::updates::Updates;
 
 use crate::command::{apply_to_settings, Command};
+use crate::ip_services::{add_service, remove_service, test_service, NewService};
 use crate::update::{
     asset_suffix, current_version, update_view, SetupInstaller, UpdateView, REPOSITORY,
 };
@@ -69,9 +72,19 @@ pub struct WindowsApp {
     journal: Arc<Mutex<Journal>>,
     checks: Arc<Mutex<CheckLog>>,
     secrets: CredentialStore,
+    /// Секретные заголовки сервисов адреса: правки списка и очистка при удалении.
+    header_secrets: HeaderSecretStore,
+    /// Одиночный запрос к новому сервису; проверку по расписанию ведёт охрана своим.
+    ip_checker: HttpIpChecker,
     autostart: RunKeyAutostart,
     updates: Arc<Updates>,
     checker: Arc<dyn ReleaseLooking>,
+}
+
+/// Значения секретных заголовков — одна запись Credential Manager на установку.
+/// Хранилище без состояния, поэтому у охраны, окна и очистки свои экземпляры.
+fn header_secrets() -> HeaderSecretStore {
+    HeaderSecretStore::new(Box::new(CredentialStore::new(IP_SERVICE_SECRETS_TARGET)))
 }
 
 impl WindowsApp {
@@ -80,26 +93,30 @@ impl WindowsApp {
         let journal = Arc::new(Mutex::new(Journal::load(&paths.journal_file())));
         let checks = Arc::new(Mutex::new(CheckLog::load(&paths.checks_file())));
 
-        let controller = Arc::new(GuardController::with_target_resolution(
-            Box::new(KernelNetworkReader::with_sources(
-                Box::new(KernelRouteProbe::default()),
-                Box::new(AdapterInterfaces),
-            )),
-            Box::new(HttpGeoProbe::new(
-                GeoEndpoints::default(),
-                Box::new(RouteNetworkPath),
-            )),
-            Box::new(CredentialStore::new(IPINFO_TARGET)),
-            Box::new(SettingsSource(settings.clone())),
-            ProcessEnforcer::new(
-                Box::new(NtProcessRegistry::new()),
-                Box::new(WindowsProcessSignaler),
-                paths.stopped_file(),
-            ),
-            Box::new(JournalWriter::new(paths.clone(), journal.clone(), notifier)),
-            Box::new(CheckWriter::new(paths.clone(), checks.clone())),
-            Box::new(WindowsTargetResolver),
-        ));
+        let controller = Arc::new(
+            GuardController::with_target_resolution(
+                Box::new(KernelNetworkReader::with_sources(
+                    Box::new(KernelRouteProbe::default()),
+                    Box::new(AdapterInterfaces),
+                )),
+                Box::new(HttpGeoProbe::new(
+                    GeoEndpoints::default(),
+                    Box::new(RouteNetworkPath),
+                )),
+                Box::new(CredentialStore::new(IPINFO_TARGET)),
+                Box::new(SettingsSource(settings.clone())),
+                ProcessEnforcer::new(
+                    Box::new(NtProcessRegistry::new()),
+                    Box::new(WindowsProcessSignaler::default()),
+                    paths.stopped_file(),
+                ),
+                Box::new(JournalWriter::new(paths.clone(), journal.clone(), notifier)),
+                Box::new(CheckWriter::new(paths.clone(), checks.clone())),
+                Box::new(WindowsTargetResolver),
+            )
+            // Без него охрана каждую проверку уводит в полную пробу: заглушка «сервисы молчат».
+            .with_ip_checker(Box::new(HttpIpChecker::new(header_secrets()))),
+        );
 
         let arch = std::env::consts::ARCH;
         let checker: Arc<dyn ReleaseLooking> =
@@ -122,6 +139,8 @@ impl WindowsApp {
             journal,
             checks,
             secrets: CredentialStore::new(IPINFO_TARGET),
+            header_secrets: header_secrets(),
+            ip_checker: HttpIpChecker::new(header_secrets()),
             autostart: RunKeyAutostart::new(VALUE_NAME),
             updates,
             checker,
@@ -186,18 +205,22 @@ impl WindowsApp {
     }
 
     pub fn tick(&self) -> TickView {
+        let snapshot = self.controller.snapshot();
         tick_view(
             &self.settings.current(),
-            &self.controller.snapshot().running,
+            &snapshot.running,
+            snapshot.address_check.as_ref(),
         )
     }
 
     pub fn settings(&self) -> SettingsView {
+        let snapshot = self.controller.snapshot();
         settings_view(
             &self.settings.current(),
-            &self.controller.snapshot().running,
+            &snapshot.running,
             &self.token(),
             self.autostart.command().is_some(),
+            snapshot.address_check.as_ref(),
             &|entry| WindowsTargetResolver.locate(entry).map(|found| found.path),
         )
     }
@@ -286,6 +309,45 @@ impl WindowsApp {
             Command::RemindLater { interval } => self.updates.remind_later(interval.into()),
             Command::DismissUpdate => self.updates.dismiss(),
             Command::SetAutoInstall { enabled } => self.updates.set_auto_install(enabled),
+            Command::TestIpService {
+                url,
+                json_field,
+                headers,
+            } => {
+                // Опора — адрес текущего проверенного чтения охраны; без неё сравнивать не с чем.
+                let reading = self
+                    .controller
+                    .snapshot()
+                    .phase
+                    .reading()
+                    .map(|r| r.ip.clone());
+                let test = test_service(
+                    &self.ip_checker,
+                    &url,
+                    json_field.as_deref(),
+                    &headers,
+                    reading.as_deref(),
+                )?;
+                return serde_json::to_value(test).map_err(|e| e.to_string());
+            }
+            Command::AddIpService {
+                name,
+                url,
+                json_field,
+                headers,
+            } => add_service(
+                &self.settings,
+                &self.header_secrets,
+                NewService {
+                    name,
+                    url,
+                    json_field,
+                    headers,
+                },
+            )?,
+            Command::RemoveIpService { id } => {
+                remove_service(&self.settings, &self.header_secrets, &id)?
+            }
             // Правки настроек исполнены выше.
             _ => {}
         }
@@ -336,18 +398,22 @@ impl WindowsApp {
         crate::uninstall::check_view(&standing)
     }
 
-    /// Снос того, что лежит вне каталогов данных: токен в Диспетчере учётных
-    /// данных и автозапуск в `HKCU\…\Run`. Каталоги сносит деинсталлятор —
-    /// учёт остановленных последним.
+    /// Снос того, что лежит вне каталогов данных: токен и секретные заголовки
+    /// сервисов адреса в Диспетчере учётных данных и автозапуск в `HKCU\…\Run`.
+    /// Каталоги сносит деинсталлятор — учёт остановленных последним.
     pub fn uninstall_cleanup(&self) -> Result<(), String> {
         let token = self
             .secrets
             .delete()
             .map_err(|e| format!("токен не удалён: {e}"));
+        let header_secrets = self
+            .header_secrets
+            .delete_all()
+            .map_err(|e| format!("секреты сервисов адреса не удалены: {e}"));
         let autostart = self
             .autostart
             .disable()
             .map_err(|e| format!("автозапуск не снят: {e}"));
-        token.and(autostart)
+        token.and(header_secrets).and(autostart)
     }
 }

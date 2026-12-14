@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,9 +18,13 @@ use weto_cli::user_path::UserPathLookup;
 use weto_config::paths::Paths;
 use weto_config::settings::Settings;
 use weto_core::geo::{ConfirmSource, GeoProbeReport, SourceOutcome};
+use weto_core::ip_service::{
+    answer_from_reply, AddressCheck, IpService, ServiceAnswer, ServiceReply,
+};
 use weto_core::network::{NetworkSnapshot, OutgoingRoute};
 use weto_core::process::ProcessSnapshot;
 use weto_sys::geo_probe::GeoProbing;
+use weto_sys::ip_check::IpChecking;
 use weto_sys::network_snapshot::NetworkSnapshotReading;
 use weto_sys::process_registry::ProcessRegistryReading;
 
@@ -92,6 +97,93 @@ impl GeoProbing for FakeGeo {
             checked_at: UNIX_EPOCH + Duration::from_secs(1_800_000_000),
             traces: Vec::new(),
         }
+    }
+}
+
+// --- сервисы адреса -------------------------------------------------------------
+
+/// Сервисы адреса: ответ по URL, запросы и значения секретных заголовков
+/// записываются. URL без ответа — «сервис не ответил».
+#[derive(Clone, Default)]
+pub struct FakeIp {
+    pub replies: Arc<Mutex<Vec<(String, ServiceReply)>>>,
+    /// Что у сервиса спросили: URL и секретные значения, что пришли вместе с запросом.
+    pub fetched: Arc<Mutex<Vec<Fetched>>>,
+}
+
+/// URL запроса и секретные значения заголовков, с которыми он ушёл.
+pub type Fetched = (String, BTreeMap<String, String>);
+
+impl FakeIp {
+    /// Ответ 200 с телом.
+    pub fn answers(&self, url: &str, body: &str) {
+        self.replies.lock().unwrap().push((
+            url.to_string(),
+            ServiceReply {
+                status: Some(200),
+                milliseconds: 41,
+                body: Some(body.to_string()),
+                failure: None,
+            },
+        ));
+    }
+
+    /// Ответ с кодом.
+    pub fn answers_with_status(&self, url: &str, status: u16, body: &str) {
+        self.replies.lock().unwrap().push((
+            url.to_string(),
+            ServiceReply {
+                status: Some(status),
+                milliseconds: 41,
+                body: Some(body.to_string()),
+                failure: None,
+            },
+        ));
+    }
+
+    pub fn fetched(&self) -> Vec<Fetched> {
+        self.fetched.lock().unwrap().clone()
+    }
+}
+
+impl IpChecking for FakeIp {
+    fn check(&self, services: &[IpService]) -> AddressCheck {
+        let mut answers = Vec::new();
+        for service in services {
+            let reply = self.fetch(service, None);
+            answers.push(ServiceAnswer {
+                name: service.name.clone(),
+                result: answer_from_reply(service.field(), &reply),
+            });
+        }
+        AddressCheck {
+            answers,
+            traces: Vec::new(),
+            checked_at: now(),
+        }
+    }
+
+    fn fetch(
+        &self,
+        service: &IpService,
+        secrets: Option<&BTreeMap<String, String>>,
+    ) -> ServiceReply {
+        self.fetched
+            .lock()
+            .unwrap()
+            .push((service.url.clone(), secrets.cloned().unwrap_or_default()));
+        self.replies
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(url, _)| *url == service.url)
+            .map(|(_, reply)| reply.clone())
+            .unwrap_or(ServiceReply {
+                status: None,
+                milliseconds: 5000,
+                body: None,
+                failure: Some("таймаут запроса".to_string()),
+            })
     }
 }
 
@@ -265,6 +357,17 @@ impl ReleaseFetching for FakeReleases {
     }
 }
 
+/// Тестовый ключ подписи релиза: у стенда он и есть ключ релизов.
+pub fn release_keys(seed: u8) -> ring::signature::Ed25519KeyPair {
+    ring::signature::Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
+}
+
+/// Ключ релизов стенда — открытая часть `release_keys(7)`.
+pub fn test_release_key() -> Vec<u8> {
+    use ring::signature::KeyPair;
+    release_keys(7).public_key().as_ref().to_vec()
+}
+
 // --- бинарник -----------------------------------------------------------------------
 
 /// Замена бинарника: куда и что записано.
@@ -275,6 +378,8 @@ pub type Replacement = (PathBuf, Vec<u8>);
 pub struct FakeBinary {
     pub writable: Arc<Mutex<bool>>,
     pub replaced: Arc<Mutex<Vec<Replacement>>>,
+    /// Компонент пути, не годящийся для службы от root; `None` — путь чист.
+    pub untrusted: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Default for FakeBinary {
@@ -282,6 +387,7 @@ impl Default for FakeBinary {
         FakeBinary {
             writable: Arc::new(Mutex::new(true)),
             replaced: Arc::new(Mutex::new(Vec::new())),
+            untrusted: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -297,6 +403,10 @@ impl BinaryFiles for FakeBinary {
             .unwrap()
             .push((executable.to_path_buf(), contents.to_vec()));
         Ok(())
+    }
+
+    fn untrusted_for_root(&self, _executable: &std::path::Path) -> Option<PathBuf> {
+        self.untrusted.lock().unwrap().clone()
     }
 }
 
@@ -360,6 +470,7 @@ pub struct Bench {
     pub ctx: Context,
     pub network: FakeNetwork,
     pub geo: FakeGeo,
+    pub ip: FakeIp,
     pub registry: FakeRegistry,
     pub processes: FakeProcesses,
     pub commands: FakeCommands,
@@ -382,6 +493,11 @@ impl Bench {
         let home = tempfile::tempdir().expect("временный каталог");
         let network = FakeNetwork::direct();
         let geo = FakeGeo::reporting("KZ");
+        let ip = FakeIp::default();
+        ip.answers(
+            "https://get.geojs.io/v1/ip.json",
+            r#"{"ip":"203.0.113.28"}"#,
+        );
         let registry = FakeRegistry::default();
         let processes = FakeProcesses::default();
         let commands = FakeCommands::default();
@@ -405,6 +521,7 @@ impl Bench {
             },
             network: Box::new(network.clone()),
             geo: Box::new(geo.clone()),
+            ip: Box::new(ip.clone()),
             registry: Box::new(registry.clone()),
             processes: Box::new(processes.clone()),
             commands: Box::new(commands.clone()),
@@ -412,6 +529,7 @@ impl Bench {
             interfaces: Box::new(interfaces.clone()),
             releases: Box::new(releases.clone()),
             binary: Box::new(binary.clone()),
+            release_key: test_release_key(),
             version: "0.2.0".to_string(),
             sudo_user: None,
             user_paths: Box::new(user_paths.clone()),
@@ -421,6 +539,7 @@ impl Bench {
             ctx,
             network,
             geo,
+            ip,
             registry,
             processes,
             commands,

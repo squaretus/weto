@@ -235,3 +235,204 @@ fn a_downloaded_release_becomes_the_current_version() {
     let binary = std::fs::read_to_string(layout.current_symlink().join("bin/weto")).unwrap();
     assert_eq!(binary, "бинарник 1.0.0");
 }
+
+// --- подпись релиза ------------------------------------------------------------
+
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use weto_update::signature::{sha256_hex, SignatureFailure};
+
+/// Релиз на диске сервера: архив, `SHA256SUMS` и подпись. Ключ — тестовый.
+struct SignedRelease {
+    served: PathBuf,
+    public_key: Vec<u8>,
+    archive_name: String,
+}
+
+fn key_pair(seed: u8) -> Ed25519KeyPair {
+    Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap()
+}
+
+fn signed_release(root: &Path, version: &str) -> SignedRelease {
+    let built = root.join("built");
+    std::fs::create_dir_all(&built).unwrap();
+    let built_archive = make_release(&built, version);
+
+    let served = root.join("served");
+    std::fs::create_dir_all(&served).unwrap();
+    let archive_name = format!("weto-{version}-{}-linux.tar.zst", std::env::consts::ARCH);
+    std::fs::copy(&built_archive, served.join(&archive_name)).unwrap();
+
+    let sums = format!(
+        "{}  {archive_name}\n{}  install.sh\n",
+        sha256_hex(&std::fs::read(served.join(&archive_name)).unwrap()),
+        "0".repeat(64)
+    );
+    std::fs::write(served.join("SHA256SUMS"), &sums).unwrap();
+    let keys = key_pair(7);
+    std::fs::write(
+        served.join("SHA256SUMS.sig"),
+        keys.sign(sums.as_bytes()).as_ref(),
+    )
+    .unwrap();
+
+    SignedRelease {
+        served,
+        public_key: keys.public_key().as_ref().to_vec(),
+        archive_name,
+    }
+}
+
+fn installer_for(root: &Path, release: &SignedRelease) -> Installer {
+    Installer::new(Layout::new(root.join("versions")), root.join("cache"))
+        .trusting_any_host_with_key_for_tests(release.public_key.clone())
+}
+
+fn nothing_is_installed(root: &Path) -> bool {
+    Layout::new(root.join("versions"))
+        .current_version()
+        .is_none()
+}
+
+#[test]
+fn a_signed_release_is_installed() {
+    let root = tempfile::tempdir().unwrap();
+    let release = signed_release(root.path(), "1.0.0");
+    let port = serve(release.served.clone());
+
+    installer_for(root.path(), &release)
+        .install(
+            &Version::parse("1.0.0").unwrap(),
+            &format!("http://127.0.0.1:{port}/{}", release.archive_name),
+        )
+        .unwrap();
+
+    let layout = Layout::new(root.path().join("versions"));
+    assert_eq!(layout.current_version().unwrap().to_string(), "1.0.0");
+}
+
+fn refused(root: &Path, release: &SignedRelease, version: &str) -> InstallError {
+    let port = serve(release.served.clone());
+    installer_for(root, release)
+        .install(
+            &Version::parse(version).unwrap(),
+            &format!("http://127.0.0.1:{port}/{}", release.archive_name),
+        )
+        .unwrap_err()
+}
+
+#[test]
+fn a_release_without_a_signature_is_not_installed() {
+    let root = tempfile::tempdir().unwrap();
+    let release = signed_release(root.path(), "1.0.0");
+    std::fs::remove_file(release.served.join("SHA256SUMS.sig")).unwrap();
+
+    let error = refused(root.path(), &release, "1.0.0");
+
+    assert!(
+        matches!(error, InstallError::Signature(SignatureFailure::Unsigned)),
+        "получили: {error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "Обновление не прошло проверку подписи: релиз не подписан"
+    );
+    assert!(nothing_is_installed(root.path()));
+}
+
+#[test]
+fn a_release_without_the_sums_is_not_installed() {
+    let root = tempfile::tempdir().unwrap();
+    let release = signed_release(root.path(), "1.0.0");
+    std::fs::remove_file(release.served.join("SHA256SUMS")).unwrap();
+
+    let error = refused(root.path(), &release, "1.0.0");
+
+    assert!(matches!(
+        error,
+        InstallError::Signature(SignatureFailure::Unsigned)
+    ));
+    assert!(nothing_is_installed(root.path()));
+}
+
+#[test]
+fn a_signature_by_another_key_is_not_installed() {
+    let root = tempfile::tempdir().unwrap();
+    let release = signed_release(root.path(), "1.0.0");
+    let sums = std::fs::read(release.served.join("SHA256SUMS")).unwrap();
+    std::fs::write(
+        release.served.join("SHA256SUMS.sig"),
+        key_pair(8).sign(&sums).as_ref(),
+    )
+    .unwrap();
+
+    let error = refused(root.path(), &release, "1.0.0");
+
+    assert!(matches!(
+        error,
+        InstallError::Signature(SignatureFailure::BadSignature)
+    ));
+    assert!(nothing_is_installed(root.path()));
+}
+
+#[test]
+fn an_archive_that_differs_from_the_signed_sum_is_not_installed() {
+    let root = tempfile::tempdir().unwrap();
+    let release = signed_release(root.path(), "1.0.0");
+    let path = release.served.join(&release.archive_name);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.push(0);
+    std::fs::write(&path, bytes).unwrap();
+
+    let error = refused(root.path(), &release, "1.0.0");
+
+    assert!(
+        matches!(&error, InstallError::Signature(SignatureFailure::ChecksumMismatch(name)) if *name == release.archive_name),
+        "получили: {error}"
+    );
+    assert!(nothing_is_installed(root.path()));
+    assert!(
+        !root
+            .path()
+            .join("cache")
+            .join("weto-1.0.0.tar.zst")
+            .exists(),
+        "скачанное осталось на диске"
+    );
+}
+
+#[test]
+fn an_archive_missing_from_the_signed_sums_is_not_installed() {
+    let root = tempfile::tempdir().unwrap();
+    let release = signed_release(root.path(), "1.0.0");
+    let sums = format!("{}  install.sh\n", "0".repeat(64));
+    std::fs::write(release.served.join("SHA256SUMS"), &sums).unwrap();
+    std::fs::write(
+        release.served.join("SHA256SUMS.sig"),
+        key_pair(7).sign(sums.as_bytes()).as_ref(),
+    )
+    .unwrap();
+
+    let error = refused(root.path(), &release, "1.0.0");
+
+    assert!(matches!(
+        error,
+        InstallError::Signature(SignatureFailure::AssetMissing(_))
+    ));
+    assert!(nothing_is_installed(root.path()));
+}
+
+/// Старый подписанный ассет не выдают за новый: имя в адресе обязано быть
+/// ровно тем, что строится из версии тега.
+#[test]
+fn an_asset_named_for_another_version_is_refused_before_any_request() {
+    let root = tempfile::tempdir().unwrap();
+    let release = signed_release(root.path(), "1.0.0");
+
+    let error = refused(root.path(), &release, "2.0.0");
+
+    assert!(
+        matches!(error, InstallError::UntrustedHost(_)),
+        "получили: {error}"
+    );
+    assert!(nothing_is_installed(root.path()));
+}

@@ -14,6 +14,7 @@ use gtk4::CssProvider;
 use weto_config::settings::Theme as SettingsTheme;
 use weto_ui::theme::{self, Theme};
 
+mod ip_services_card;
 pub mod lifecycle;
 pub mod settings_window;
 pub mod state;

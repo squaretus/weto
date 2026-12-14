@@ -1,5 +1,5 @@
 {
-  "version": 6,
+  "version": 8,
   "about": [
     "Контракт формата выгрузки журнала. Одну и ту же форму обязаны давать обе",
     "реализации: macOS/Tests/WetoSharedTests/JournalExportFixtureTests.swift и",
@@ -26,7 +26,15 @@
     "по умолчанию сериализуется объектом, поэтому на Linux стоит свой сериализатор.",
     "",
     "forbiddenSubstrings — то, чего в файле не должно быть никогда: токен ipinfo",
-    "уходит заголовком, а заголовки в журнал не записываются вовсе.",
+    "уходит заголовком (Bearer ...), а заголовки в трассы не записываются вовсе.",
+    "Имя заголовка сервиса адреса в выгрузке законно (settings.ipServices[].headers) —",
+    "Authorization из запрещённых убран; значения секретных заголовков и токен ipinfo в файл",
+    "не попадают, у секретного заголовка value — \"••••\". Это проверяют сами раннеры.",
+    "",
+    "schemaVersion 5: settings.ipServices — [{name, url, jsonField, enabled, builtin,",
+    "headers: [{name, value, secret}]}] и новый повод проверки addressChanged.",
+    "ipServiceKeys и ipServiceHeaderKeys — ключи элемента settings.ipServices и его заголовка;",
+    "сервис без поля JSON выгружается с \"jsonField\": null, а не без ключа.",
     "",
     "phases — длительности фаз запроса (DNS, соединение, TLS, первый байт), nil у фазы,",
     "которая не завершилась, 0 — у фазы, которой не было. Linux пока пишет null: ureq фаз не отдаёт.",
@@ -52,7 +60,7 @@
     "и получают исход как обычно. Журналы отвечают на разные вопросы — «что weto",
     "сделал на старте» и «почему этот процесс стоял»."
   ],
-  "schemaVersion": 4,
+  "schemaVersion": 5,
   "envelopeKeys": [
     "app",
     "checks",
@@ -72,9 +80,23 @@
     "blockedCountries",
     "blockedIPRanges",
     "hasIPInfoToken",
+    "ipServices",
     "isEnabled",
     "targets",
     "vpnAppRule"
+  ],
+  "ipServiceKeys": [
+    "name",
+    "url",
+    "jsonField",
+    "enabled",
+    "builtin",
+    "headers"
+  ],
+  "ipServiceHeaderKeys": [
+    "name",
+    "value",
+    "secret"
   ],
   "eventKeys": [
     "confirmSource",
@@ -145,6 +167,7 @@
     "trigger"
   ],
   "checkTriggers": [
+    "addressChanged",
     "manual",
     "networkChange",
     "schedule",
@@ -188,9 +211,7 @@
   ],
   "bodyLimit": 4096,
   "forbiddenSubstrings": [
-    "Bearer ",
-    "Authorization",
-    "authorization"
+    "Bearer "
   ],
   "order": "newestFirst"
 }

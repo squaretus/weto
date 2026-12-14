@@ -206,6 +206,7 @@ final class GuardRunner {
                 confirmationFetcher: URLSessionHTTPFetcher(timeout: Constants.geoConfirmationTimeoutSeconds),
                 token: { [box = settings.tokenBox] in box.value }
             ),
+            ipChecker: IPChecker(),
             locator: ProcessRegistry(),
             signaler: ProcessSignaler(),
             ledger: StoppedLedger(storage: CLI.ledgerStorage(paths)),
@@ -434,7 +435,7 @@ final class GuardRunner {
             now: now,
             phase: vm.phase,
             lastReading: vm.lastReading,
-            lastProbeAt: vm.lastReport?.checkedAt,
+            lastProbeAt: vm.lastCheckedAt,
             pauseDeadline: vm.pauseDeadline,
             outgoing: vm.lastSnapshot?.outgoing,
             vpnAppRule: settings.vpnAppRule,
@@ -446,7 +447,9 @@ final class GuardRunner {
             runningTargets: vm.runningTargets,
             pausedProcesses: vm.pausedProcesses,
             pauseCeiling: settings.pauseCeiling,
-            updateAvailable: updateWatch?.available
+            updateAvailable: updateWatch?.available,
+            ipServices: settings.activeIPServices.map(\.name),
+            addressCheck: vm.lastAddressCheck
         ))
         do {
             try status.write(to: paths.statusFile)

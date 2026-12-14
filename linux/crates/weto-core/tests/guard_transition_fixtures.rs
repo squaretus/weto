@@ -17,7 +17,7 @@ use weto_core::policy::{GuardDecision, UnprovenReason, UnsafeEvidence};
 
 /// Версия схемы, под которую написан раннер. Расхождение — отказ, а не молчаливый
 /// пропуск: иначе новая версия фикстур прогонялась бы старыми правилами.
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 5;
 
 #[test]
 fn every_fixture_case_matches_the_machine() {
@@ -84,6 +84,7 @@ fn the_runner_rejects_a_phase_that_differs() {
             detail: None,
             observed: None,
             cause: None,
+            groups: None,
         }),
     };
     let ceiling = Duration::from_secs(60);
@@ -390,6 +391,14 @@ struct Reason {
     detail: Option<String>,
     observed: Option<String>,
     cause: Option<String>,
+    groups: Option<Vec<Group>>,
+}
+
+/// Адрес и имена сервисов адреса, его назвавших, — в порядке групп файла.
+#[derive(Deserialize)]
+struct Group {
+    address: String,
+    services: Vec<String>,
 }
 
 impl Reason {
@@ -405,6 +414,18 @@ impl Reason {
                     .observed
                     .clone()
                     .unwrap_or_else(|| panic!("«{case}»: addressChanged без наблюдаемого адреса")),
+            },
+            "ipServicesDisagree" => UnprovenReason::IpServicesDisagree {
+                groups: self
+                    .groups
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("«{case}»: ipServicesDisagree без групп"))
+                    .iter()
+                    .map(|group| weto_core::ip_service::AddressGroup {
+                        address: group.address.clone(),
+                        services: group.services.clone(),
+                    })
+                    .collect(),
             },
             "confirmationUnavailable" => UnprovenReason::ConfirmationUnavailable,
             // Решением политики не бывает — её ставит только `verdictLost`, — но фазу

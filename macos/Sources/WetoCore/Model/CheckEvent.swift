@@ -30,6 +30,8 @@ public struct CheckEvent: Codable, Equatable, Identifiable, Sendable {
         /// по построению (никого не завершали), а молча пустое чтение учёта
         /// неотличимо от «возобновлять нечего».
         case startupRecovery
+        /// Полная проба, начатая потому, что сервисы адреса назвали новый адрес.
+        case addressChanged
 
         public var displayText: String {
             switch self {
@@ -38,6 +40,7 @@ public struct CheckEvent: Codable, Equatable, Identifiable, Sendable {
             case .schedule: return "расписание"
             case .settingsChange: return "правка настроек"
             case .startupRecovery: return "восстановление после падения"
+            case .addressChanged: return "сменился адрес"
             }
         }
     }
@@ -139,7 +142,7 @@ public struct CheckEvent: Codable, Equatable, Identifiable, Sendable {
     /// раз в пять секунд съела бы ёмкость за четыре минуты и не сказала бы ничего.
     public var isWorthRecording: Bool {
         switch trigger {
-        case .manual, .networkChange, .settingsChange, .startupRecovery:
+        case .manual, .networkChange, .settingsChange, .startupRecovery, .addressChanged:
             return true
         case .schedule:
             return outcome.isFailedRequest

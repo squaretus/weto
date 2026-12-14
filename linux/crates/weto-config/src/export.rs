@@ -15,12 +15,14 @@ use serde::{Deserialize, Serialize};
 use crate::checks::CheckEvent;
 use crate::journal::KillEvent;
 use crate::settings::Settings;
+use weto_core::ip_service::SECRET_MASK;
 
 /// Версия формата. Меняется, когда старый разбор перестаёт понимать новый файл.
 /// Версия 2: рядом с завершениями появились проверки.
 /// Версия 3: записи паузы, происхождение показаний, фазы запроса, matchedBy.
 /// Версия 4: matchBases пополнился shell — записи шелла в плане паузы.
-pub const SCHEMA_VERSION: u32 = 4;
+/// Версия 5: settings.ipServices и повод проверки addressChanged.
+pub const SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +64,27 @@ pub struct ExportedSettings {
     /// без него отказ ipinfo не объяснить.
     #[serde(rename = "hasIPInfoToken")]
     pub has_ipinfo_token: bool,
+    /// Сервисы адреса. Имя заголовка законно в выгрузке, значение секретного — нет.
+    pub ip_services: Vec<ExportedIpService>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedIpService {
+    pub name: String,
+    pub url: String,
+    pub json_field: Option<String>,
+    pub enabled: bool,
+    pub builtin: bool,
+    pub headers: Vec<ExportedHeader>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedHeader {
+    pub name: String,
+    /// У секретного заголовка — `••••`, что бы ни лежало в настройках.
+    pub value: String,
+    pub secret: bool,
 }
 
 impl JournalExport {
@@ -82,8 +105,12 @@ impl JournalExport {
             schema_version: SCHEMA_VERSION,
             exported_at,
             app: ExportedApp {
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                platform: "Linux".to_string(),
+                // Версия вшивается сборкой (`WETO_VERSION`), у самого крейта её нет:
+                // без этого выгрузка с любой установленной версии называла `0.0.0`.
+                version: option_env!("WETO_VERSION")
+                    .unwrap_or(env!("CARGO_PKG_VERSION"))
+                    .to_string(),
+                platform: platform_name().to_string(),
                 os_version,
             },
             settings: ExportedSettings {
@@ -95,6 +122,30 @@ impl JournalExport {
                 allowed_countries,
                 allowed_ip_ranges: settings.allowed_ip_ranges.clone(),
                 has_ipinfo_token: has_token,
+                ip_services: settings
+                    .ip_services
+                    .iter()
+                    .map(|service| ExportedIpService {
+                        name: service.name.clone(),
+                        url: service.url.clone(),
+                        json_field: service.field().map(str::to_string),
+                        enabled: service.enabled,
+                        builtin: service.builtin,
+                        headers: service
+                            .headers
+                            .iter()
+                            .map(|header| ExportedHeader {
+                                name: header.name.clone(),
+                                value: if header.secret {
+                                    SECRET_MASK.to_string()
+                                } else {
+                                    header.value.clone().unwrap_or_default()
+                                },
+                                secret: header.secret,
+                            })
+                            .collect(),
+                    })
+                    .collect(),
             },
             events,
             checks,
@@ -121,6 +172,16 @@ impl JournalExport {
     }
 }
 
+/// Платформа выгрузки. Крейт общий у Linux и Windows, и выгрузка с Windows
+/// подписывалась «Linux».
+fn platform_name() -> &'static str {
+    if cfg!(windows) {
+        "Windows"
+    } else {
+        "Linux"
+    }
+}
+
 #[cfg(test)]
 mod stamp_tests {
     use super::JournalExport;
@@ -136,5 +197,20 @@ mod stamp_tests {
             JournalExport::file_name(&JournalExport::stamp(at)),
             "weto-journal-2026-11-10-1432.json"
         );
+    }
+
+    /// Выгрузку разбирают, не зная, откуда она: платформа обязана быть своя.
+    #[test]
+    fn the_export_names_the_platform_it_was_made_on() {
+        let export = JournalExport::build(
+            &crate::settings::Settings::default(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            UNIX_EPOCH,
+            "ядро".to_string(),
+        );
+        let expected = if cfg!(windows) { "Windows" } else { "Linux" };
+        assert_eq!(export.app.platform, expected);
     }
 }

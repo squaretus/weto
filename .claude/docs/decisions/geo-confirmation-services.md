@@ -8,10 +8,22 @@ bug — it either kills the user's targets on a healthy VPN, or leaves them runn
 traffic is already leaking. Rate limits matter more than usual: every user behind one VPN
 exit shares that exit's address, so per-client-IP quotas are effectively per-VPN quotas.
 
+## Amendment: the address is asked elsewhere, and the full probe is rarer
+
+[ip-address-services](ip-address-services.md) split the check. Every 5 s the guard asks only the
+configurable **address services** (default: built-in `geojs`, `get.geojs.io/v1/ip.json`) for the
+external IPv4. The chain described below — ipinfo for the address and primary country, then a
+confirmation — is the *full probe*, and it runs only for a new address, an incomplete reading or
+when the address services gave no agreement. So "asked on every probe" and the per-tick quota
+arithmetic below describe the former rhythm: today ipinfo is the only IP source of the **full
+probe**, not of the guard. The measured hosts, the per-destination egress and the cooldown rules
+still apply, now to two groups: the full-probe trio and whatever the user adds as an address
+service (checked against the current exit at add time).
+
 ## Decision
 
-- **Three services, no more.** `v4.api.ipinfo.io/lite/me` is the only IP source and the primary
-  country source, asked on every probe; the two confirmations are `get.geojs.io` and
+- **Three services, no more** (in the full probe). `v4.api.ipinfo.io/lite/me` is its IP source and
+  the primary country source; the two confirmations are `get.geojs.io` and
   `free.freeipapi.com`. Three is the ceiling because a per-tick rhythm across more of them would
   blow the smaller quotas, and every extra service is another thing to re-measure.
 - **A service is only trustworthy while the provider releases it through the chosen profile.**
@@ -51,7 +63,7 @@ KZ-released ones are candidates; the RU-released ones describe the provider's ot
 
 | Service | Released as | Limit | Verdict |
 |---|---|---|---|
-| ipinfo Lite (`v4.api.ipinfo.io`) | KZ profile | token required, no daily or monthly cap | IP source and primary country, asked every probe |
+| ipinfo Lite (`v4.api.ipinfo.io`) | KZ profile | token required, no daily or monthly cap | IP source and primary country of the full probe |
 | `free.freeipapi.com` | KZ profile | 60 requests/minute, no key | confirmation, interchangeable with geojs |
 | `get.geojs.io` | KZ profile | no published cap | confirmation, interchangeable with freeipapi |
 | `api.country.is` | KZ profile | 10 requests/second, no quota, free for commercial use | documented spare — swap in by changing one URL constant |
@@ -85,7 +97,9 @@ each one into a dead `claude` on a perfectly healthy VPN.
 
 What changed:
 
-- ipinfo keeps the 5 s cadence — it is the detector of a country change, and it has no declared limit.
+- ipinfo kept the 5 s cadence — it was the detector of a country change, and it has no declared limit.
+  (Since [ip-address-services](ip-address-services.md) the 5 s cadence belongs to the address check;
+  ipinfo is asked on a new address.)
 - The confirmation answers "which country is *this address* in". For an unchanged address that answer
   does not change every five seconds, so it is cached by address: one request per minute instead of
   twelve, ~1.7% of the shared per-node quota instead of 20%.

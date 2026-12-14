@@ -21,7 +21,6 @@ ksni = "0.3"
 tar = "0.4"
 zstd = "0.13"
 flate2 = "1"
-sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "sync", "macros"] }
 resvg = "0.45"
 ureq = { version = "2", features = ["tls"], default-features = false }

@@ -10,6 +10,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 ureq = { workspace = true }
+# Ed25519 и SHA-256: тот же ring, что уже под rustls у ureq, — нового в дереве нет.
+ring = "0.17"
 tar = { workspace = true }
 zstd = { workspace = true }
 

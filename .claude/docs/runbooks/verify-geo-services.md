@@ -126,8 +126,22 @@ Already-measured spares, so a swap does not start from scratch: `api.country.is`
 requests/second, no quota, free for commercial use) and `ipwho.is` (1000/day, no key — per client
 IP, so per VPN exit).
 
+### 6. A user-added address service
+
+The same logic applies to the **address services** from the settings card «Сервисы адреса» /
+`weto ipservice`. They are not part of the three-service ceiling: the list is the user's, and the
+built-in `geojs` (`get.geojs.io/v1/ip.json`, field `ip`) is released through the profile like its
+`country.json` sibling. Adding one is tested against the current verified exit, without ipinfo
+(`weto ipservice test <name>` repeats it without changing anything). «Адрес … совпадает с текущим
+адресом выхода» is the only good answer; «Провайдер выпускает этот сервис другим выходом» means
+step 2 would disqualify it. Since the provider's choice drifts, a service that passed once can
+start pausing targets with «Сервисы адреса разошлись» — re-run steps 1–3 for it and switch it off
+(`weto ipservice off <name>`; the last active one cannot be switched off).
+
 ## Notes
 
+- The three-service ceiling and the cooldown below describe the **full probe** (ipinfo plus the
+  confirmations), which runs for a new address or an incomplete reading, not on every 5 s check.
 - Most IP checkers are released as RU by this provider, Russian services among them. That is a
   property of the provider's per-destination egress selection, not of the services.
 - The guard asks at most three services on purpose: a per-tick rhythm across more of them would

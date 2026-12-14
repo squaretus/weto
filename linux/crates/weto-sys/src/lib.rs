@@ -14,6 +14,8 @@ pub mod autostart;
 pub mod background;
 pub mod desktop_entries;
 pub mod geo_probe;
+pub mod header_secrets;
+pub mod ip_check;
 pub mod network_events;
 pub mod network_snapshot;
 pub mod notifications;

@@ -62,7 +62,7 @@ grep -qx 'Name=Weto' "$FAKE_HOME/.local/share/applications/weto.desktop" || {
 echo "=== версия совпадает с тегом ==="
 REPORTED="$("$FAKE_HOME/.local/bin/weto" --version)"
 [ "$REPORTED" = "$VERSION" ] || {
-    echo "бинарник сообщает «$REPORTED», ожидалось «$VERSION»" >&2
+    echo "бинарник сообщает «${REPORTED}», ожидалось «${VERSION}»" >&2
     exit 1
 }
 

@@ -43,6 +43,15 @@ public final class GuardVM {
     /// Что ответил каждый сервис в последней пробе — материал попапа.
     public private(set) var lastReport: GeoProbeReport?
 
+    /// Итог последней проверки адреса: что назвал каждый сервис и к чему они пришли.
+    public private(set) var lastAddressCheck: AddressCheckReport?
+
+    /// Когда закончилась последняя проверка целиком — вместе с полной пробой, если она пошла,
+    /// и после применения её ответа. Время промежуточной проверки адреса сюда не входит:
+    /// `weto check` ждёт именно эту отметку и иначе печатал бы паузу «Адрес сменился…»,
+    /// пока ipinfo ещё летит.
+    public private(set) var lastCheckedAt: Date?
+
     /// Идёт проверка, запрошенная пользователем.
     public private(set) var isProbing = false
 
@@ -65,6 +74,7 @@ public final class GuardVM {
     @ObservationIgnored private let checkLog: CheckLogStore
     @ObservationIgnored private let snapshotReader: NetworkSnapshotReading
     @ObservationIgnored private let geoProbe: GeoProbing
+    @ObservationIgnored private let ipChecker: IPChecking
     @ObservationIgnored private let locator: ProcessLocating
     @ObservationIgnored private let resolver: TargetResolving
     @ObservationIgnored private let signaler: ProcessSignaling
@@ -157,6 +167,7 @@ public final class GuardVM {
         checkLog: CheckLogStore = CheckLogStore(storage: InMemoryCheckLog()),
         snapshotReader: NetworkSnapshotReading,
         geoProbe: GeoProbing,
+        ipChecker: IPChecking,
         locator: ProcessLocating,
         resolver: TargetResolving = TargetResolver(),
         signaler: ProcessSignaling,
@@ -177,6 +188,7 @@ public final class GuardVM {
         self.checkLog = checkLog
         self.snapshotReader = snapshotReader
         self.geoProbe = geoProbe
+        self.ipChecker = ipChecker
         self.locator = locator
         self.resolver = resolver
         self.signaler = signaler
@@ -203,11 +215,15 @@ public final class GuardVM {
             settings: settings,
             snapshotReader: snapshotReader,
             geoProbe: geoProbe,
+            ipChecker: ipChecker,
             debounceInterval: debounceInterval,
             now: now,
             vpnAppStatus: { [weak self] in self?.vpnAppStatus() ?? .notChosen },
             onPhase: { [weak self] phase, effect, origin in self?.apply(phase, effect: effect, origin: origin) },
             onReport: { [weak self] report in self?.receive(report) },
+            onTraceOnlyReport: { [weak self] report in self?.lastReport = report },
+            onAddressCheck: { [weak self] check in self?.lastAddressCheck = check },
+            onCheckFinished: { [weak self] moment in self?.lastCheckedAt = moment },
             onCheck: { [weak self] check in self?.checkLog.record(check) }
         )
 
@@ -751,8 +767,11 @@ public final class GuardVM {
     /// Пауза, ждавшая ответа, узнала свою настоящую причину — эпизод называет её.
     /// «Выход ещё не проверен» не отвечало бы, кто именно промолчал: ради этого
     /// вопроса журнал и читают, когда цели завершились по потолку.
+    /// Так же ждёт ответа пауза, начатая сменой адреса: если полная проба назвала не тот
+    /// адрес, что сервисы адреса, её настоящая причина — расхождение. Раз причина
+    /// заменилась, прежней в `previous` уже нет, и называется она один раз.
     private func nameWaitingPauseReason(from previous: GuardPhase, to phase: GuardPhase) {
-        guard case .paused(_, .exitNotVerified) = previous,
+        guard case .paused(_, let waiting) = previous, waiting.isAwaitingAnswer,
               case .paused(_, let reason) = phase, reason != previous.pausedReason,
               let episodeID = pauseEpisodeID
         else { return }
@@ -1310,7 +1329,8 @@ public final class GuardVM {
             vpnAppStatus: String(describing: vpnAppStatus()),
             // Происхождение приходит от контроллера: он один знает, чем принято решение.
             verdictOrigin: lastReading == nil ? nil : lastOrigin,
-            services: lastReport?.traces ?? [],
+            // Сперва проверка адреса: именно по ней охрана решила, спрашивать ли ipinfo.
+            services: (lastAddressCheck?.traces ?? []) + (lastReport?.traces ?? []),
             probedAt: lastReport?.checkedAt,
             appVersion: Constants.appVersion
         )
@@ -1363,6 +1383,16 @@ public final class GuardVM {
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in self?.handle(.tick) }
             }
+        }
+    }
+}
+
+private extension UnprovenReason {
+    /// Причина временная: пауза с ней ждёт ответа пробы и ещё назовёт настоящую.
+    var isAwaitingAnswer: Bool {
+        switch self {
+        case .exitNotVerified, .addressChanged: return true
+        case .geoUnavailable, .confirmationUnavailable, .ipServicesDisagree: return false
         }
     }
 }

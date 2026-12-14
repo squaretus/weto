@@ -5,11 +5,13 @@
 //! Идут на раннерах Windows в CI; на других системах файла нет.
 #![cfg(windows)]
 
+use std::collections::BTreeMap;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use weto_core::path_text::same_path;
 use weto_core::process::{ProcessSnapshot, TargetKind};
+use weto_sys::header_secrets::HeaderSecretStore;
 use weto_sys::network_snapshot::{InterfaceListing, KernelRouteProbe};
 use weto_sys::process_registry::ProcessRegistryReading;
 use weto_sys::process_signaler::{ProcessSignal, ProcessSignaling, PROCESS_GONE};
@@ -17,9 +19,12 @@ use weto_sys::secret_store::SecretStoring;
 use weto_sys::target_resolver::TargetResolving;
 use weto_sys_windows::autostart::RunKeyAutostart;
 use weto_sys_windows::interfaces::AdapterInterfaces;
-use weto_sys_windows::process_registry::NtProcessRegistry;
+use weto_sys_windows::process_registry::{query_processes, NtProcessRegistry};
 use weto_sys_windows::process_signaler::WindowsProcessSignaler;
-use weto_sys_windows::secret_store::CredentialStore;
+use weto_sys_windows::process_table::{
+    RawThread, THREAD_STATE_WAITING, WAIT_REASON_SUSPENDED, WAIT_REASON_WR_SUSPENDED,
+};
+use weto_sys_windows::secret_store::{CredentialStore, IPINFO_TARGET, IP_SERVICE_SECRETS_TARGET};
 use weto_sys_windows::target_resolver::{without_verbatim_prefix, WindowsTargetResolver};
 
 /// Долгий консольный процесс: `ping` на петлю — есть на любой Windows.
@@ -49,6 +54,63 @@ fn eventually_stopped(registry: &NtProcessRegistry, pid: u32, stopped: bool) -> 
         std::thread::sleep(Duration::from_millis(50));
     }
     false
+}
+
+/// Стоп так, как его шлёт охрана: повтор раз в 250 мс, пока ядро не покажет
+/// процесс стоящим. Одного стопа мало не по вине сигналера: Windows сама рождает
+/// потоки в приостановленном процессе — фабрика пула потоков в ядре поднимает
+/// исполнителя под завершение I/O, — и приостановку они не наследуют. Охрана
+/// дозамораживает их следующим проходом (повторный стоп своему процессу —
+/// `suspend_running_threads`), тест обязан делать то же: прежде один стоп
+/// и три секунды ожидания падали на раннерах то на x86_64, то на aarch64.
+///
+/// Не встал — сообщение называет потоки, которые не стоят, и сколько потоков
+/// было до первого стопа: родившийся поток и отказ приостановки различимы.
+fn stop_as_the_guard_does(
+    registry: &NtProcessRegistry,
+    signaler: &WindowsProcessSignaler,
+    pid: u32,
+) -> Result<(), String> {
+    let threads_before = threads_of(pid).len();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let sent = signaler.send(ProcessSignal::Stop, &[pid as i32]);
+        if let Some(code) = sent[0].error_code {
+            return Err(format!("стоп отказан: код {code}"));
+        }
+        let observed = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < observed {
+            if find(registry, pid).is_some_and(|process| process.is_stopped) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let threads = threads_of(pid);
+    let running: Vec<_> = threads
+        .iter()
+        .filter(|thread| {
+            !(thread.state == THREAD_STATE_WAITING
+                && (thread.wait_reason == WAIT_REASON_SUSPENDED
+                    || thread.wait_reason == WAIT_REASON_WR_SUSPENDED))
+        })
+        .collect();
+    Err(format!(
+        "потоков до стопа {threads_before}, сейчас {}; не стоят (state, wait_reason): {:?}",
+        threads.len(),
+        running
+            .iter()
+            .map(|thread| (thread.state, thread.wait_reason))
+            .collect::<Vec<_>>()
+    ))
+}
+
+fn threads_of(pid: u32) -> Vec<RawThread> {
+    query_processes()
+        .into_iter()
+        .find(|process| process.pid == pid as i32)
+        .map(|process| process.threads)
+        .unwrap_or_default()
 }
 
 /// Урок macOS: обход отдавал четверть списка — свежую, и все тесты, порождавшие
@@ -109,13 +171,13 @@ fn the_command_line_and_the_parent_are_read() {
 #[test]
 fn a_process_is_paused_resumed_and_terminated() {
     let registry = NtProcessRegistry::new();
-    let signaler = WindowsProcessSignaler;
+    let signaler = WindowsProcessSignaler::default();
     let mut child = pinging(60);
     let pid = child.id() as i32;
 
-    let stop = signaler.send(ProcessSignal::Stop, &[pid]);
-    assert_eq!(stop[0].error_code, None);
-    assert!(eventually_stopped(&registry, child.id(), true), "не встал");
+    if let Err(why) = stop_as_the_guard_does(&registry, &signaler, child.id()) {
+        panic!("не встал: {why}");
+    }
 
     let resume = signaler.send(ProcessSignal::Resume, &[pid]);
     assert_eq!(resume[0].error_code, None);
@@ -133,7 +195,7 @@ fn a_process_is_paused_resumed_and_terminated() {
 /// консоль её не теряет (на Linux тут ловушки tmux и SIGTTIN, здесь их нет).
 #[test]
 fn a_console_program_finishes_normally_after_a_pause() {
-    let signaler = WindowsProcessSignaler;
+    let signaler = WindowsProcessSignaler::default();
     let mut child = pinging(3);
     let pid = child.id() as i32;
 
@@ -144,11 +206,156 @@ fn a_console_program_finishes_normally_after_a_pause() {
     assert!(child.wait().unwrap().success());
 }
 
+/// Процесс доработал и вышел с успехом за отведённое время. Замороженный
+/// навсегда не выйдет никогда, и `wait()` повесил бы тест вместо отказа.
+fn finishes_within(child: &mut Child, seconds: u64) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.success();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    child.kill().ok();
+    child.wait().ok();
+    false
+}
+
+/// Поток, родившийся в стоящем процессе, — то, что делает сама Windows, когда VPN
+/// выключается и рвёт соединения цели: пул поднимает исполнителя под завершения
+/// I/O, и приостановку процесса тот не наследует. Здесь поток ждёт в `Sleep`
+/// бесконечно, этого довольно: процесс перестаёт выглядеть стоящим.
+fn start_thread_in(pid: u32) {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::Threading::{
+        CreateRemoteThread, OpenProcess, INFINITE, PROCESS_ALL_ACCESS,
+    };
+
+    // SAFETY: имена — C-строки; kernel32 загружен по одному адресу
+    // во всех процессах сеанса, поэтому адрес `Sleep` годится и в чужом —
+    // пока тест и `ping` одной архитектуры (тесты собираются нативно; x64-тест
+    // под эмуляцией на ARM64 взял бы адрес не того kernel32).
+    unsafe {
+        let kernel32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+        let sleep = GetProcAddress(kernel32, c"Sleep".as_ptr().cast()).expect("нет Sleep");
+        let start: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(sleep);
+        let process = OpenProcess(PROCESS_ALL_ACCESS, 0, pid);
+        assert!(
+            !process.is_null(),
+            "процесс не открылся: {}",
+            GetLastError()
+        );
+        let thread = CreateRemoteThread(
+            process,
+            std::ptr::null(),
+            0,
+            Some(start),
+            INFINITE as usize as *const c_void,
+            0,
+            std::ptr::null_mut(),
+        );
+        assert!(!thread.is_null(), "поток не создан: {}", GetLastError());
+        CloseHandle(thread);
+        CloseHandle(process);
+    }
+}
+
+/// Повторный стоп уже стоящему — не вторая заморозка: одно продолжение
+/// поднимает процесс, и он доделывает своё.
+#[test]
+fn a_repeated_stop_is_undone_by_one_resume() {
+    let registry = NtProcessRegistry::new();
+    let signaler = WindowsProcessSignaler::default();
+    let mut child = pinging(3);
+    let pid = child.id() as i32;
+
+    for _ in 0..3 {
+        assert_eq!(
+            signaler.send(ProcessSignal::Stop, &[pid])[0].error_code,
+            None
+        );
+    }
+    if let Err(why) = stop_as_the_guard_does(&registry, &signaler, child.id()) {
+        panic!("не встал: {why}");
+    }
+    assert_eq!(
+        signaler.send(ProcessSignal::Resume, &[pid])[0].error_code,
+        None
+    );
+
+    assert!(
+        finishes_within(&mut child, 15),
+        "после одного продолжения процесс стоит: стопы накопились"
+    );
+}
+
+/// Зависание цели после выключения VPN. Посреди паузы в процессе рождается
+/// идущий поток, охрана видит цель идущей и шлёт стоп снова. Прежде это был
+/// второй `NtSuspendProcess`: старые потоки получали второй слой, одно продолжение
+/// снимало один, а живой новый поток убеждал учёт, что цель пошла, — запись
+/// уходила, цель стояла навсегда. Теперь повторный стоп дозамораживает только
+/// новый поток, и одного продолжения хватает всем.
+#[test]
+fn a_thread_born_during_the_pause_does_not_freeze_the_target_forever() {
+    let registry = NtProcessRegistry::new();
+    let signaler = WindowsProcessSignaler::default();
+    let mut child = pinging(4);
+    let pid = child.id() as i32;
+
+    if let Err(why) = stop_as_the_guard_does(&registry, &signaler, child.id()) {
+        panic!("не встал: {why}");
+    }
+
+    start_thread_in(child.id());
+    assert!(
+        eventually_stopped(&registry, child.id(), false),
+        "новый поток не виден: процесс всё ещё выглядит стоящим"
+    );
+
+    if let Err(why) = stop_as_the_guard_does(&registry, &signaler, child.id()) {
+        panic!("повторный стоп не остановил новый поток: {why}");
+    }
+
+    assert_eq!(
+        signaler.send(ProcessSignal::Resume, &[pid])[0].error_code,
+        None
+    );
+    assert!(
+        finishes_within(&mut child, 15),
+        "после продолжения цель заморожена: слои приостановки накопились"
+    );
+}
+
+/// Продолжение снимает нашу приостановку целиком: следующая пауза того же
+/// процесса — снова настоящая, а не «уже стоит».
+#[test]
+fn a_resumed_process_is_paused_again() {
+    let registry = NtProcessRegistry::new();
+    let signaler = WindowsProcessSignaler::default();
+    let mut child = pinging(60);
+    let pid = child.id() as i32;
+
+    for round in 0..2 {
+        if let Err(why) = stop_as_the_guard_does(&registry, &signaler, child.id()) {
+            panic!("круг {round}: не встал: {why}");
+        }
+        signaler.send(ProcessSignal::Resume, &[pid]);
+        assert!(
+            eventually_stopped(&registry, child.id(), false),
+            "круг {round}: не пошёл"
+        );
+    }
+    child.kill().ok();
+    child.wait().ok();
+}
+
 /// Процесса нет — сигнал считается доставленным: цель достигнута. Отказ вызова
 /// (pid 0) — не доставка.
 #[test]
 fn a_vanished_process_counts_as_delivered_and_pid_zero_is_refused() {
-    let signaler = WindowsProcessSignaler;
+    let signaler = WindowsProcessSignaler::default();
     let mut child = pinging(1);
     let pid = child.id() as i32;
     child.wait().unwrap();
@@ -200,6 +407,39 @@ fn a_token_round_trips_through_the_credential_manager() {
     store.delete().unwrap();
     assert_eq!(store.load().unwrap(), None);
     store.delete().expect("удалить отсутствующее — не ошибка");
+}
+
+/// Секретные заголовки сервисов адреса — одна запись Credential Manager со своим
+/// именем: токен ipinfo лежит рядом и затронут быть не должен.
+#[test]
+fn header_secrets_live_in_their_own_credential_next_to_the_token() {
+    let pid = std::process::id();
+    let token = CredentialStore::new(&format!("com.weto.test.token.{pid}"));
+    let headers = HeaderSecretStore::new(Box::new(CredentialStore::new(&format!(
+        "com.weto.test.headers.{pid}"
+    ))));
+    assert_ne!(IP_SERVICE_SECRETS_TARGET, IPINFO_TARGET);
+    token.save("токен").unwrap();
+
+    headers
+        .put(
+            "abc",
+            BTreeMap::from([("X-Api-Key".to_string(), "секрет-123".to_string())]),
+        )
+        .unwrap();
+    assert_eq!(
+        headers
+            .values_of("abc")
+            .get("X-Api-Key")
+            .map(String::as_str),
+        Some("секрет-123")
+    );
+    headers.forget("abc").unwrap();
+    assert!(headers.values_of("abc").is_empty());
+    headers.delete_all().expect("стереть пустое — не ошибка");
+
+    assert_eq!(token.load().unwrap().as_deref(), Some("токен"));
+    token.delete().unwrap();
 }
 
 #[test]

@@ -12,6 +12,8 @@ in `WetoSystem`; everything that holds state lives in `WetoShared`.
   decision entry points
 - `macos/Sources/WetoCore/ProcessMatcher.swift` — rules × processes → pids to kill / rows to show
 - `macos/Sources/WetoCore/ProcessTree.swift` — parent/child index shared by both matcher passes
+- `macos/Sources/WetoCore/ProgramPath.swift` — `sameProgramAcrossVersions`: two absolute paths name
+  the same program of a neighbouring version (text only, the disk is not read)
 - `macos/Sources/WetoCore/IPAddress.swift`, `IPRange.swift` — `inet_pton` parsing, CIDR containment
 - `macos/Sources/WetoCore/GeoResponses.swift` — DTOs and decoding for ipinfo / freeipapi / geojs
 - `macos/Sources/WetoCore/GeoFailure.swift` — HTTP status / `URLError` code → wording shown to the user;
@@ -21,8 +23,23 @@ in `WetoSystem`; everything that holds state lives in `WetoShared`.
 - `macos/Sources/WetoCore/GuardMachine.swift` — `GuardPhase` (six phases, five titles — see
   `docs/design-system.md` "Щит статуса"), `GuardInput`, `GuardEffect`, the pure reducer
   `GuardMachine.apply(_:at:)`. Pinned by the shared golden fixture
-  `shared/fixtures/guard-transitions.json` (version 3), run by both `GuardMachineTests` here
-  and the Rust counterpart in `linux-guard`.
+  `shared/fixtures/guard-transitions.json` (version 5), run by both `GuardMachineTests` here
+  and the Rust counterpart in `linux-guard`. Since v5: a pause that began as `addressChanged`
+  changes its reason to `ipServicesDisagree` (countdown kept), and the boundary — no other
+  "unproven" replaces it.
+- `macos/Sources/WetoCore/AddressCheck.swift` — the address-service answers and what they mean:
+  `IPServiceReading`/`IPServiceAnswer`/`IPServiceFailure` (texts shared with the journal and the
+  add-time check), `AddressAgreement` (`agreed`/`disagreed(groups)`/`insufficient`),
+  `AddressCheckReport` (`ipinfoDisagreement(ipinfoAddress:)` — services agreed on A, ipinfo named
+  B), `AddressGroup` (`ipinfoName` = "ipinfo"), `IPServiceVerdict` (the add-time test result),
+  and `AddressCheck.agreement/extractAddress/verdict/consensusText`. Pure; the port is
+  `weto-core/src/ip_service.rs`.
+- `macos/Sources/WetoCore/IPService.swift` — `IPService` (id, name, https URL, `jsonField` path,
+  `IPServiceHeader`s with `secret`, `enabled`, `builtin`), the built-in `geojs`
+  (`Constants.geojsIPURL`), `IPServiceList` (invariants: built-in is not removable, at least one
+  active, a bad stored list is repaired on read) and `IPServiceListError` with the shared texts.
+  Secret header values are never in `IPService`: `IPServiceSecrets` is the shape of the protected
+  record (`Constants.ipServiceSecretsAccount` = `ip-service-secrets`).
 - `macos/Sources/WetoCore/PauseCeiling.swift` — the four pause-ceiling choices (1/2/5/10 min,
   `standard` = 1 min), `init(storedSeconds:)` (unknown → 1 min) and `durationText` («5 мин»,
   «90 с») shared by the settings segments and the `pauseExpired` wording
@@ -57,7 +74,11 @@ in `WetoSystem`; everything that holds state lives in `WetoShared`.
   `TargetRule`, `KillEvent`, `KillDiagnostics`, `JournalExport`, `NetworkPhases` (per-request DNS /
   connect / TLS / first-byte timings, `stalledPhase` tells a dead tunnel from a slow service),
   `CheckEvent` (one connectivity-check attempt — trigger, outcome, fingerprint; the second journal,
-  see `weto-shared.md`)
+  see `weto-shared.md`; trigger `addressChanged` = a full probe started because the services named a
+  new address). `JournalExport.currentSchemaVersion` is 5: `settings.ipServices` (name, url,
+  `jsonField` as an explicit `null`, enabled, builtin, headers) with secret values replaced by
+  `IPServiceExport.Header.maskedValue` (`••••`); fixture `shared/fixtures/journal-export.json` v8,
+  keys `ipServiceKeys` / `ipServiceHeaderKeys`
 - `macos/Sources/WetoCore/Model/JournalEpisode.swift` — the journal as the window and `weto journal`
   read it: `group(_:)` folds `KillEvent`s by `episodeID`, ordered by the episode's newest record.
   Title — distinct target names joined by «, »; summary and readout from the earliest record;
@@ -98,6 +119,13 @@ in `WetoSystem`; everything that holds state lives in `WetoShared`.
 - `ProcessMatcher.matches(in:rules:) → [MatchedProcess]`, `.pids(in:rules:) → [Int32]`
 - `ProcessMatcher.runningTargets(in:rules:) → [RunningTarget]` — UI rows, one per session
 - `NetworkSnapshot.verdictFingerprint → String` — the interface carrying the verdict request plus its local address, nothing else
+- `AddressCheck.agreement(of: [IPServiceReading]) → AddressAgreement` — the rule: N=1 must answer;
+  N=2 both, equal; N≥3 two equal and none different (silence is `insufficient`, never a disagreement)
+- `AddressCheck.extractAddress(from:field:) → Result<String, IPServiceFailure>` — field path through
+  `.` (a number segment indexes an array) or the whole body; IPv6 is a refusal (`.ipv6`), the guard compares IPv4
+- `AddressCheck.verdict(of:reference:) → IPServiceVerdict` — add-time test against the current exit
+  address; only `matchesExit` and `noReference` are `isAcceptable`
+- `IPServiceList(stored:)`, `.add/.setEnabled/.remove`, `IPService.isValidURL` (https only)
 - `IPAddress.isValid(_:)`, `IPRange.init?(_:)`, `IPRange.contains(_:)`
 - `GeoResponses.decodeIPInfo/decodeFreeIPAPI/decodeGeoJS/makeReading`
 - `ReleaseParser.parse(_:currentVersion:) → Result<UpdateInfo, Error>`, `ReleaseParser.latestReleaseURL`
@@ -148,6 +176,17 @@ in `WetoSystem`; everything that holds state lives in `WetoShared`.
   (effect `.none`); `.safe` without a reading keeps it standing. Already `paused`/`danger` —
   `.verdictLost` changes nothing, so a path change can neither resume nor restart the ceiling.
   Decision: the 2026-10-30 amendment in `decisions/pause-instead-of-kill.md`.
+- **`ipServicesDisagree` is a pause reason, decided outside `decide`.** `GuardPolicy.decide` knows
+  the reason (`UnprovenReason.ipServicesDisagree([AddressGroup])`, text «Сервисы адреса разошлись:
+  geojs, myip — A; ipinfo — B») but never produces it: `GuardController` substitutes it into an
+  `unproven` decision when the address check or the probe-vs-services comparison disagrees. In
+  `GuardMachine` it replaces **only** the reason `addressChanged`, keeping `since`; every other
+  "unproven" leaves that pause as it is. Groups are ordered by service count, then by first place
+  in the list. Rule and rationale: `decisions/ip-address-services.md`.
+- **Address services are validated at the door, not inside.** `IPService.isValidURL` (https +
+  host) and `IPServiceList` run in the settings store; the guard trusts the list. https is not a
+  style choice — secret headers must not travel in clear, and the transport adds "no redirects"
+  (a 3xx is the service's refusal, `IPServiceFailure.http`).
 - **Country comparison is case-insensitive at compare time**, not at storage time: both the blocked
   and the allowed sets, and the readings, are uppercased inside `decide`, so persisted settings may
   hold any casing.
@@ -168,6 +207,14 @@ in `WetoSystem`; everything that holds state lives in `WetoShared`.
   `"/"` (so sibling bundles sharing a name prefix do not match, and a trailing slash in the stored
   path is tolerated); `binary` compares full-path equality against `launchPaths`; `script` requires an
   exact equality with one `argv` element — never a substring, and never the interpreter path.
+  `binary` and `script` also accept the same program of a neighbouring version
+  (`ProgramPath.sameProgramAcrossVersions`): same segment count, identical file name, and every
+  differing directory segment differs only in its first dotted series of two or more numbers, with
+  the text before and after it identical (`/Applications/Tool/1.0.9/Tool` ↔ `…/1.1.0/Tool`,
+  `~/.nvm/versions/node/v20.11.0/…` ↔ `v22.1.0`). A lone number is not a version (`Python311`), and
+  the file name is exact (`python3.11` ≠ `python3.12`). The rule is shared with
+  `path_text::same_program_across_versions` in `weto-core`; on macOS case is significant, as in all
+  matching. `appBundle` does not use it.
 - **Cycles in the process tree are assumed possible.** `ProcessTree.descendants` relies on a shared
   `seen` set plus `stepLimit = processes.count * 2`, and `topmostMatch` is bounded by the pid count.
   A snapshot where a parent points at its own descendant must terminate, not hang.
@@ -254,5 +301,7 @@ in `WetoSystem`; everything that holds state lives in `WetoShared`.
 - `features/terminal-version.md`, `modules/weto-cli.md` — the only place a tunnel is chosen
 - `bugs/`, `decisions/` — `decisions/vpn-app-instead-of-tunnel.md`,
   `decisions/vpn-tunnel-in-terminal-version.md`,
-  `decisions/geo-confirmation-services.md`, `decisions/pause-instead-of-kill.md`,
-  `bugs/tmux-takes-the-terminal-from-a-paused-target.md`
+  `decisions/geo-confirmation-services.md`, `decisions/ip-address-services.md`,
+  `decisions/pause-instead-of-kill.md`,
+  `bugs/tmux-takes-the-terminal-from-a-paused-target.md`,
+  `bugs/target-named-by-its-version-directory.md`

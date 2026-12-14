@@ -13,7 +13,9 @@ parsing, validation and persistence happen in the stores.
 - `macos/Sources/WetoMenuBar/MenuBarLabel.swift`
 - `macos/Sources/WetoMenuBar/StatusPopupView.swift` — shield + title + refresh/gear, the three
   explanation lines (`StatusPresentation.explanation(for:)`, shown when `.shouldExplain`; the
-  paused «what's next» line carries no countdown — the pills do), the geo readout, live target
+  paused «what's next» line carries no countdown — the pills do), the geo readout (built by
+  `StatusPresentation.lines(for:report:addressCheck:…)` — who named the address; on a disagreement
+  one line per address, the later ones with an empty key and no «:»), live target
   pills. Под паузой у пилюли `WetoPauseBadge`, у цели в фоне после неё `WetoBackgroundLabel`. Кнопка
   «Вернуть в терминал» стоит после пилюли и только при `.offered`, вне паузы; подсказка «Не удалось
   вернуть автоматически…» стоит под строкой при `.failed` (`GuardVM.terminalReturns`)
@@ -27,8 +29,22 @@ parsing, validation and persistence happen in the stores.
 - `macos/Sources/WetoMenuBar/Settings/NetworkSettingsCard.swift` — VPN app, ipinfo token and the
   «Таймаут» row: a `WetoSegmentedControl` over `PauseCeiling.allCases` bound to
   `settings.pauseCeiling` through the binding setter (not `onChange`); the explanation is a `WetoHint` «?» right after «Таймаут»; token and timeout labels share one column (`labelColumn`)
+- `macos/Sources/WetoMenuBar/Settings/IPServicesCard.swift` — «Сервисы адреса», **right after
+  «Сеть и гео»**: a row per service (name, caption `JSON, поле ip: <url>` · headers count, the
+  last answer with its time or an amber «нет ответа», a system switch — locked for the only
+  active service, a trash — absent for the built-in but its place is kept so the switches stand on
+  one vertical), a «Согласие» row (`AddressCheck.consensusText`, the hint explains the rule), then
+  «URL + Проверить» (Enter also checks), the «Поле JSON» row, headers (name + value; a
+  `WetoIconToggle` makes the value secret and the field a `SecureField`; «Добавить заголовок» is a
+  `WetoTextLinkButtonStyle`), the raw answer in a `WetoResponseBlock` with the found address
+  highlighted, the verdict in a `WetoNote` (green — matches the exit, amber — nothing to compare with,
+  red — refusal), and «Название» + «Отменить»/«Сохранить», enabled only after an acceptable check.
+  State and texts are in `WetoShared/IPServicesCardModel.swift` (`IPServicesCardText`, identical on
+  Linux and Windows)
 - `macos/Sources/WetoMenuBar/Settings/GeoListCard.swift` — built twice, for the blacklist and the whitelist
-- `macos/Sources/WetoMenuBar/Settings/MaintenanceCard.swift`
+- `macos/Sources/WetoMenuBar/Settings/MaintenanceCard.swift` — «Удалить Weto…» asks the
+  administrator password **first** (`maintenance.authorizeUninstall()`); on refusal an `NSAlert`
+  «Weto не удалён … Weto продолжает работу.» and nothing is stopped or removed
 - `macos/Sources/WetoMenuBar/Settings/JournalCard.swift` — latest 20 episodes; «Показаны последние 20 из N» counts episodes
 - `macos/Sources/WetoMenuBar/Settings/SettingsFooter.swift`
 - `macos/Resources/Weto-Info.plist` — bundle identity plus residency flags (copied by `macos/scripts/make-app.sh`);
@@ -70,9 +86,10 @@ parsing, validation and persistence happen in the stores.
 - Mutates persisted state through stores on user input: `settings.targets`,
   `settings.vpnAppRule`, `settings.appTheme`,
   `settings.addEntry(_:to:)` / `removeEntry(_:from:)` (both geo lists), `settings.setIPInfoToken`
-  (Keychain write), `eventLog.clear()`
+  (Keychain write), `settings.addIPService/setIPServiceEnabled/removeIPService` (list in
+  `UserDefaults`, secret header values in the Keychain record `ip-service-secrets`), `eventLog.clear()`
 - `MaintenanceCard` writes/removes `~/Library/LaunchAgents/com.weto.app.plist` via
-  `launchAgent.enable()`/`disable()`, runs `maintenance.closeApp()` / `uninstall()` and
+  `launchAgent.enable()`/`disable()`, runs `maintenance.closeApp()` / `uninstall(authorization:)` and
   calls `NSApplication.shared.terminate` on success. Uninstall first awaits
   `coordinator.confirmResumed()` in a `Task` (up to `resumeConfirmations` = 6 polls,
   `resumeConfirmationStep` = 300 ms) — re-sent `SIGCONT`s plus a re-read of the scan

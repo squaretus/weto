@@ -6,10 +6,10 @@ mod support;
 
 use std::time::{Duration, SystemTime};
 
-use support::{now, Bench};
+use support::{now, release_keys, Bench};
 use weto_cli::update::{
     asset_name, checksum_for, extract_binary, replace_file, sha256_hex, Check, FetchError,
-    UpdateWatch, LATEST_RELEASE_URL, SUMS_ASSET,
+    UpdateWatch, LATEST_RELEASE_URL, SIGNATURE_ASSET, SUMS_ASSET,
 };
 use weto_update::version::Version;
 
@@ -43,11 +43,23 @@ fn release_json(tag: &str, assets: &[(&str, &str)]) -> Vec<u8> {
         .into_bytes()
 }
 
-/// Релиз 0.3.0 с архивом под эту машину и суммами к нему.
+/// Релиз 0.3.0 с архивом под эту машину, суммами к нему и подписью.
 struct Published {
     archive_url: String,
     sums_url: String,
+    signature_url: String,
     binary: Vec<u8>,
+}
+
+/// Подставляет `sums` в релиз вместе с подписью ключа с зерном `seed`.
+fn sign_sums(bench: &Bench, published: &Published, sums: &str, seed: u8) {
+    let mut bodies = bench.releases.bodies.lock().unwrap();
+    bodies.retain(|(url, _)| *url != published.sums_url && *url != published.signature_url);
+    bodies.push((published.sums_url.clone(), Ok(sums.as_bytes().to_vec())));
+    bodies.push((
+        published.signature_url.clone(),
+        Ok(release_keys(seed).sign(sums.as_bytes()).as_ref().to_vec()),
+    ));
 }
 
 fn publish(bench: &Bench) -> Published {
@@ -56,28 +68,32 @@ fn publish(bench: &Bench) -> Published {
     let archive = archive_with("weto", &binary);
     let archive_url = format!("{DOWNLOADS}/{name}");
     let sums_url = format!("{DOWNLOADS}/{SUMS_ASSET}");
+    let signature_url = format!("{DOWNLOADS}/{SIGNATURE_ASSET}");
     bench.releases.answers(
         LATEST_RELEASE_URL,
         Ok(release_json(
             "v0.3.0",
-            &[(&name, &archive_url), (SUMS_ASSET, &sums_url)],
+            &[
+                (&name, &archive_url),
+                (SUMS_ASSET, &sums_url),
+                (SIGNATURE_ASSET, &signature_url),
+            ],
         )),
     );
-    bench.releases.answers(
-        &sums_url,
-        Ok(format!(
-            "{}  weto-0.3.0-x86_64-linux.tar.zst\n{}  {name}\n",
-            "0".repeat(64),
-            sha256_hex(&archive)
-        )
-        .into_bytes()),
-    );
-    bench.releases.answers(&archive_url, Ok(archive));
-    Published {
+    bench.releases.answers(&archive_url, Ok(archive.clone()));
+    let published = Published {
         archive_url,
         sums_url,
+        signature_url,
         binary,
-    }
+    };
+    let sums = format!(
+        "{}  weto-0.3.0-x86_64-linux.tar.zst\n{}  {name}\n",
+        "0".repeat(64),
+        sha256_hex(&archive)
+    );
+    sign_sums(bench, &published, &sums, 7);
+    published
 }
 
 /// Стенд, чей бинарник лежит на диске: путь замены — после разворота симлинков.
@@ -173,6 +189,7 @@ fn update_replaces_the_binary_with_the_verified_one() {
         [
             LATEST_RELEASE_URL.to_string(),
             published.sums_url,
+            published.signature_url,
             published.archive_url
         ]
     );
@@ -265,8 +282,67 @@ fn refused(bench: &Bench, expected: &str) {
     assert!(bench.binary.replaced.lock().unwrap().is_empty());
 }
 
+/// Подпись верна, а архив — другой: сумма из подписанного списка не сходится.
 #[test]
 fn a_checksum_mismatch_replaces_nothing() {
+    let bench = bench_with_binary();
+    let published = publish(&bench);
+    let name = asset_name(&v("0.3.0"));
+    bench.releases.bodies.lock().unwrap().insert(
+        0,
+        (published.archive_url, Ok(archive_with("weto", b"evil"))),
+    );
+
+    refused(
+        &bench,
+        &format!(
+            "Обновление не прошло проверку подписи: контрольная сумма {name} не совпала \
+             — ничего не заменено"
+        ),
+    );
+}
+
+#[test]
+fn signed_sums_without_our_archive_replace_nothing() {
+    let bench = bench_with_binary();
+    let published = publish(&bench);
+    let name = asset_name(&v("0.3.0"));
+    let sums = format!("{}  другое.tar.gz\n", "a".repeat(64));
+    sign_sums(&bench, &published, &sums, 7);
+
+    refused(
+        &bench,
+        &format!(
+            "Обновление не прошло проверку подписи: файла {name} нет в списке контрольных \
+             сумм — ничего не заменено"
+        ),
+    );
+}
+
+/// Подпись чужим ключом и испорченные суммы — одно: «подпись не совпала».
+#[test]
+fn a_signature_by_another_key_replaces_nothing() {
+    let bench = bench_with_binary();
+    let published = publish(&bench);
+    let name = asset_name(&v("0.3.0"));
+    let sums = format!(
+        "{}  {name}\n",
+        sha256_hex(&archive_with("weto", &published.binary))
+    );
+    sign_sums(&bench, &published, &sums, 8);
+
+    refused(
+        &bench,
+        "Обновление не прошло проверку подписи: подпись не совпала — ничего не заменено",
+    );
+    assert!(
+        !bench.releases.requested().contains(&published.archive_url),
+        "архив скачан до проверки подписи"
+    );
+}
+
+#[test]
+fn sums_changed_after_signing_replace_nothing() {
     let bench = bench_with_binary();
     let published = publish(&bench);
     let name = asset_name(&v("0.3.0"));
@@ -280,26 +356,7 @@ fn a_checksum_mismatch_replaces_nothing() {
 
     refused(
         &bench,
-        &format!("контрольная сумма {name} не совпала с SHA256SUMS — ничего не заменено"),
-    );
-}
-
-#[test]
-fn sums_without_our_archive_replace_nothing() {
-    let bench = bench_with_binary();
-    let published = publish(&bench);
-    let name = asset_name(&v("0.3.0"));
-    bench.releases.bodies.lock().unwrap().insert(
-        0,
-        (
-            published.sums_url,
-            Ok(format!("{}  другое.tar.gz\n", "a".repeat(64)).into_bytes()),
-        ),
-    );
-
-    refused(
-        &bench,
-        &format!("в SHA256SUMS нет суммы для {name} — ничего не заменено"),
+        "Обновление не прошло проверку подписи: подпись не совпала — ничего не заменено",
     );
 }
 
@@ -317,7 +374,29 @@ fn a_release_without_sums_replaces_nothing() {
 
     refused(
         &bench,
-        "в релизе 0.3.0 нет SHA256SUMS — без контрольной суммы ничего не заменено",
+        "Обновление не прошло проверку подписи: релиз не подписан — ничего не заменено",
+    );
+    assert_eq!(bench.releases.requested(), [LATEST_RELEASE_URL]);
+}
+
+#[test]
+fn a_release_without_a_signature_replaces_nothing() {
+    let bench = bench_with_binary();
+    let name = asset_name(&v("0.3.0"));
+    bench.releases.answers(
+        LATEST_RELEASE_URL,
+        Ok(release_json(
+            "v0.3.0",
+            &[
+                (&name, &format!("{DOWNLOADS}/{name}")),
+                (SUMS_ASSET, &format!("{DOWNLOADS}/{SUMS_ASSET}")),
+            ],
+        )),
+    );
+
+    refused(
+        &bench,
+        "Обновление не прошло проверку подписи: релиз не подписан — ничего не заменено",
     );
     assert_eq!(bench.releases.requested(), [LATEST_RELEASE_URL]);
 }
@@ -373,6 +452,7 @@ fn an_untrusted_link_is_never_fetched() {
             &[
                 (&name, &evil),
                 (SUMS_ASSET, &format!("{DOWNLOADS}/{SUMS_ASSET}")),
+                (SIGNATURE_ASSET, &format!("{DOWNLOADS}/{SIGNATURE_ASSET}")),
             ],
         )),
     );
@@ -413,16 +493,18 @@ fn an_archive_without_weto_alone_replaces_nothing() {
     let published = publish(&bench);
     let name = asset_name(&v("0.3.0"));
     let wrong = archive_with("weto-cli", b"binary");
-    let mut bodies = bench.releases.bodies.lock().unwrap();
-    bodies.insert(0, (published.archive_url, Ok(wrong.clone())));
-    bodies.insert(
-        0,
-        (
-            published.sums_url,
-            Ok(format!("{}  {name}\n", sha256_hex(&wrong)).into_bytes()),
-        ),
+    bench
+        .releases
+        .bodies
+        .lock()
+        .unwrap()
+        .insert(0, (published.archive_url.clone(), Ok(wrong.clone())));
+    sign_sums(
+        &bench,
+        &published,
+        &format!("{}  {name}\n", sha256_hex(&wrong)),
+        7,
     );
-    drop(bodies);
 
     refused(
         &bench,

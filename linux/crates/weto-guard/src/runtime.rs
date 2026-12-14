@@ -484,6 +484,13 @@ fn new_id() -> String {
 /// Охрана на адаптерах Linux. На Windows свою собирает `weto-ffi` — из тех же
 /// частей, но с адаптерами `weto-sys-windows`.
 #[cfg(target_os = "linux")]
+pub fn system_ip_checker(paths: &Paths) -> weto_sys::ip_check::HttpIpChecker {
+    weto_sys::ip_check::HttpIpChecker::new(weto_sys::header_secrets::HeaderSecretStore::new(
+        Box::new(FileSecretStore::new(paths.ip_service_secrets_file())),
+    ))
+}
+
+#[cfg(target_os = "linux")]
 pub fn system_controller(
     paths: &Paths,
     settings: Box<dyn SettingsProviding>,
@@ -506,6 +513,7 @@ pub fn system_controller(
         reporter,
         checks,
     )
+    .with_ip_checker(Box::new(system_ip_checker(paths)))
 }
 
 /// Шаг такта по фазе: чаще — пока цели не работают, терминальную цель,

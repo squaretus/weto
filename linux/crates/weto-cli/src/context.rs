@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use weto_config::paths::{Paths, APP_DIR, CLI_DIR};
 use weto_sys::geo_probe::{GeoEndpoints, GeoProbing, HttpGeoProbe, RouteNetworkPath};
+use weto_sys::ip_check::IpChecking;
 use weto_sys::network_snapshot::{KernelNetworkReader, NetworkSnapshotReading};
 use weto_sys::process_registry::{ProcRegistry, ProcessRegistryReading};
 
@@ -167,12 +168,17 @@ pub struct Context {
     pub network: Box<dyn NetworkSnapshotReading>,
     pub geo: Box<dyn GeoProbing>,
     pub registry: Box<dyn ProcessRegistryReading>,
+    /// Сервисы адреса: `add` и `test` спрашивают их, ipinfo не трогая.
+    pub ip: Box<dyn IpChecking>,
     pub processes: Box<dyn ProcessControl>,
     pub commands: Box<dyn CommandRunning>,
     pub clock: Box<dyn Clock>,
     pub interfaces: Box<dyn InterfaceListing>,
     pub releases: Box<dyn ReleaseFetching>,
     pub binary: Box<dyn BinaryFiles>,
+    /// Ключ, которым проверяется подпись релиза: у настоящей системы — ключ
+    /// релизов, у стенда — тестовый.
+    pub release_key: Vec<u8>,
     /// Своя версия — та, что вшита сборкой (`WETO_VERSION`).
     pub version: String,
     /// Кто вызвал `sudo` (`SUDO_USER`, не root): голое имя цели, не найденное
@@ -187,12 +193,14 @@ impl Context {
     /// Настоящая система.
     pub fn from_env() -> Context {
         let identity = Identity::from_env();
+        let paths = if identity.is_root {
+            Paths::system()
+        } else {
+            Paths::from_env_named(CLI_DIR)
+        };
         Context {
-            paths: if identity.is_root {
-                Paths::system()
-            } else {
-                Paths::from_env_named(CLI_DIR)
-            },
+            ip: Box::new(weto_guard::runtime::system_ip_checker(&paths)),
+            paths,
             system_paths: Paths::system(),
             app_data_dir: Paths::from_env_named(APP_DIR).data_dir,
             identity,
@@ -208,6 +216,7 @@ impl Context {
             interfaces: Box::new(KernelInterfaces),
             releases: Box::new(HttpReleases::new()),
             binary: Box::new(DiskBinary),
+            release_key: weto_update::signature::release_public_key(),
             version: crate::version().to_string(),
             sudo_user: std::env::var("SUDO_USER")
                 .ok()

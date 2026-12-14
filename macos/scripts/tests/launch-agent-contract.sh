@@ -46,8 +46,17 @@ grep -q 'MachServices' scripts/postinstall \
 
 grep -q 'bootstrap system' scripts/postinstall \
     || fail "postinstall не загружает демон в системный домен"
-grep -q 'bootout system/com.weto.helper' scripts/preinstall \
-    || fail "preinstall не выгружает демон перед подменой файлов"
+# Демон обновления ставит сам себя: установщик — его потомок. Выгрузка в preinstall
+# убивала установку на середине, поэтому демон перезапускает postinstall в конце,
+# а `trap … EXIT` поднимает его, если скрипт упал раньше.
+grep -qE '^[^#]*bootout[^#]*system/\$?\{?(HELPER_LABEL|com\.weto\.helper)' scripts/preinstall \
+    && fail "preinstall выгружает демон обновления — установщик, его потомок, умирает вместе с ним"
+grep -q 'bootout "system/\$HELPER_LABEL"' scripts/postinstall \
+    || fail "postinstall не перезапускает демон"
+grep -q 'trap .* EXIT' scripts/postinstall \
+    || fail "postinstall не поднимает демон обратно при сбое (trap … EXIT)"
+grep -q 'AbandonProcessGroup' scripts/postinstall \
+    || fail "в plist демона нет AbandonProcessGroup — установщик не переживёт перезапуск демона"
 grep -q 'bootout system/com.weto.helper' Resources/uninstall-weto.sh \
     || fail "деинсталлятор не выгружает демон"
 
@@ -74,6 +83,13 @@ grep -q 'Library/LaunchAgents' scripts/postinstall \
     || fail "postinstall не пишет агент в Library/LaunchAgents пользователя"
 grep -q 'asuser' scripts/postinstall \
     || fail "postinstall не использует launchctl asuser для сеанса пользователя"
+# Домашний каталог принадлежит пользователю: root, пишущий в него или меняющий
+# владельца по его путям, отдаёт повышение прав подменой пути. Пишет процесс
+# пользователя (`sudo -u`), а `chown` по этим путям не нужен вовсе.
+grep -q 'sudo' scripts/postinstall \
+    || fail "postinstall не пишет в домашний каталог от имени пользователя (sudo -u)"
+grep -qE '^[^#]*(chown|chmod)[^#]*(AGENTS_DIR|\$PLIST|HOME_DIR)' scripts/postinstall \
+    && fail "postinstall меняет владельца или права по путям в домашнем каталоге от root"
 grep -q 'bootstrap' scripts/postinstall \
     || fail "postinstall не загружает агент через bootstrap"
 grep -q 'pgrep' scripts/postinstall \

@@ -60,6 +60,11 @@ private final class FailureBox: @unchecked Sendable {
     }
 }
 
+/// Подтверждение администратора на удаление. Имена типов пакета обновления
+/// наружу выставлены здесь: экран настроек про `UpdateKit` не знает.
+public typealias UninstallApproval = UninstallAuthorization
+public typealias UninstallRefusal = UninstallAuthorizationFailure
+
 public struct Maintenance {
 
     private let agent: LaunchAgentManaging
@@ -107,7 +112,16 @@ public struct Maintenance {
         agent.bootout()
     }
 
-    public func uninstall() -> MaintenanceResult {
+    /// Подтверждение администратора на удаление: системное окно с паролем, вызывающий
+    /// блокируется до ответа. Спрашивается **до** первого удаляемого шага: отказ
+    /// оставляет приложение целым, а не наполовину удалённым. `nil` в успехе — демона
+    /// нет, и просить подтверждение не у кого.
+    public func authorizeUninstall() -> Result<UninstallApproval?, UninstallRefusal> {
+        guard let helper else { return .success(nil) }
+        return helper.authorizeUninstall().map { Optional($0) }
+    }
+
+    public func uninstall(authorization: UninstallApproval?) -> MaintenanceResult {
         var result = MaintenanceResult()
 
         // Первым шагом — выгрузка: удалять файл автозапуска у загруженного
@@ -126,10 +140,14 @@ public struct Maintenance {
 
         remove(journalsDirectory, as: .removeJournals, into: &result)
 
-        switch secrets.write(nil, account: "token") {
-        case .success:
+        // Значения секретных заголовков сервисов адреса — та же защищённая запись, что и токен:
+        // стираются вместе с ним, одним шагом.
+        let tokenErased = secrets.write(nil, account: "token")
+        let headersErased = secrets.write(nil, account: Constants.ipServiceSecretsAccount)
+        switch (tokenErased, headersErased) {
+        case (.success, .success):
             result.completed.append(.removeToken)
-        case .failure(let error):
+        case (.failure(let error), _), (_, .failure(let error)):
             result.failures.append((.removeToken, error.displayText))
         }
 
@@ -137,7 +155,12 @@ public struct Maintenance {
 
         // Демон снимает сам себя: у приложения нет прав на /Library.
         if let helper {
-            let failure = Self.awaitHelperUninstall(helper)
+            let failure: String?
+            if let authorization {
+                failure = Self.awaitHelperUninstall(helper, authorization: authorization)
+            } else {
+                failure = "нет подтверждения администратора"
+            }
             if let failure {
                 result.failures.append((.removeHelper, failure))
             } else {
@@ -180,11 +203,14 @@ public struct Maintenance {
 
     /// Ответ демона ждём ограниченное время: удаление не должно зависнуть,
     /// если демона нет или он не отвечает.
-    private static func awaitHelperUninstall(_ helper: HelperUninstalling) -> String? {
+    private static func awaitHelperUninstall(
+        _ helper: HelperUninstalling,
+        authorization: UninstallAuthorization
+    ) -> String? {
         let semaphore = DispatchSemaphore(value: 0)
         let box = FailureBox()
 
-        helper.uninstallHelper { failure in
+        helper.uninstallHelper(authorization: authorization) { failure in
             box.value = failure
             semaphore.signal()
         }

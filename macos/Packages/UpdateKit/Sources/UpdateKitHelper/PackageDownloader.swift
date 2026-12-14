@@ -6,6 +6,8 @@ import UpdateKitCore
 public final class PackageDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
 
     private let configuration: UpdateFeedConfiguration
+    /// Кому обязаны принадлежать рабочие каталоги: в бою root, тест подставляет себя.
+    private let trustedOwner: uid_t
     private let lock = NSLock()
     private var onProgress: (@Sendable (Double) -> Void)?
     private var completion: (@Sendable (Result<String, Error>) -> Void)?
@@ -15,8 +17,9 @@ public final class PackageDownloader: NSObject, URLSessionDownloadDelegate, @unc
         delegateQueue: nil
     )
 
-    public init(configuration: UpdateFeedConfiguration) {
+    public init(configuration: UpdateFeedConfiguration, trustedOwner: uid_t = 0) {
         self.configuration = configuration
+        self.trustedOwner = trustedOwner
         super.init()
     }
 
@@ -27,13 +30,18 @@ public final class PackageDownloader: NSObject, URLSessionDownloadDelegate, @unc
     ) {
         // Адрес приходит из сети: подставлять его в загрузчик без проверки нельзя —
         // подменённый ответ увёл бы установку на чужой файл.
-        guard ReleasePackageURL.isTrusted(string), let url = URL(string: string) else {
+        guard ReleasePackageURL.isTrusted(
+            string, owner: configuration.owner, repository: configuration.repository
+        ), let url = URL(string: string) else {
             completion(.failure(HelperError.invalidURL))
             return
         }
 
         do {
             try prepareWorkingDirectory()
+        } catch let error as HelperError {
+            completion(.failure(error))
+            return
         } catch {
             completion(.failure(HelperError.downloadFailed(error.localizedDescription)))
             return
@@ -50,6 +58,21 @@ public final class PackageDownloader: NSObject, URLSessionDownloadDelegate, @unc
     }
 
     // MARK: - URLSessionDownloadDelegate
+
+    /// Перенаправлять можно только на хосты доставки релизов GitHub.
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url, ReleasePackageURL.isTrustedRedirect(url) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
 
     public func urlSession(
         _ session: URLSession,
@@ -98,19 +121,12 @@ public final class PackageDownloader: NSObject, URLSessionDownloadDelegate, @unc
 
     /// Каталог под root с правами 0700: через /tmp идти нельзя — между скачиванием
     /// и `installer -pkg` пакет можно подменить из пользовательского процесса.
+    /// Проверяется и сам каталог, и его родитель (`/var/db/weto`): не ссылка, владелец
+    /// root, права не шире 0700. Иначе отказ с текстом — он попадёт в журнал демона.
     private func prepareWorkingDirectory() throws {
-        let manager = FileManager.default
-        if manager.fileExists(atPath: configuration.workingDirectory) {
-            try manager.setAttributes(
-                [.posixPermissions: 0o700], ofItemAtPath: configuration.workingDirectory
-            )
-        } else {
-            try manager.createDirectory(
-                at: URL(fileURLWithPath: configuration.workingDirectory),
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-        }
+        let parent = (configuration.workingDirectory as NSString).deletingLastPathComponent
+        try TrustedPath.ensureDirectory(parent, owner: trustedOwner)
+        try TrustedPath.ensureDirectory(configuration.workingDirectory, owner: trustedOwner)
     }
 
     /// Ответ уходит один раз: `didCompleteWithError` приходит и после
