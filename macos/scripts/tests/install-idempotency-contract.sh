@@ -61,6 +61,7 @@ cat > "$SANDBOX/bin/launchctl" <<'STUB'
 echo "$*" >> "$WETO_LAUNCHCTL_LOG"
 case "${1:-}" in
     asuser) shift 2; exec "$@" ;;
+    bootstrap) case "${2:-}" in gui/*) [ -z "${WETO_LAUNCHCTL_FAIL_BOOTSTRAP_GUI:-}" ] || exit 1 ;; esac ;;
     print)  exit "${WETO_LAUNCHCTL_PRINT_STATUS:-0}" ;;
 esac
 exit 0
@@ -69,11 +70,26 @@ STUB
 # `sudo -u <пользователь> <команда…>`: домашний каталог открыт на запись только
 # на время команды. Это и есть «процесс пользователя»: root-скрипт вне этой
 # заглушки писать в домашний каталог не может.
+#
+# Обратное тоже проверяется: настоящий пользователь не пишет ни в /Library, ни в /var/db,
+# а песочница этого не воспроизводит (каталоги принадлежат тому же, кто запускает тест).
+# Поэтому заглушка отказывает любой команде, чей аргумент — путь в песочнице вне дома:
+# так plist демона, отправленный «от пользователя», падает, как падал бы на настоящей системе.
 cat > "$SANDBOX/bin/sudo" <<'STUB'
 #!/bin/bash
 echo "sudo $*" >> "$WETO_SUDO_LOG"
 [ "${1:-}" = "-u" ] || { echo "sudo без -u" >&2; exit 2; }
 shift 2
+[ -z "${WETO_SUDO_FAIL:-}" ] || { echo "sudo: отказ по условию теста" >&2; exit 1; }
+for arg in "$@"; do
+    case "$arg" in
+        "$WETO_TEST_SANDBOX"/*)
+            case "$arg" in
+                "$WETO_INSTALL_HOME"/*) ;;
+                *) echo "sudo: пользователь не может писать вне домашнего каталога: $arg" >&2; exit 13 ;;
+            esac ;;
+    esac
+done
 chmod -R u+w "$WETO_INSTALL_HOME"
 "$@"
 status=$?
@@ -111,6 +127,7 @@ DAEMON_PLIST="$SANDBOX/Library/LaunchDaemons/com.weto.helper.plist"
 PIN_DIR="$SANDBOX/var/db/weto"
 PIN="$PIN_DIR/client-cdhash"
 
+export WETO_TEST_SANDBOX="$SANDBOX"
 export WETO_INSTALL_ROOT="$SANDBOX"
 export WETO_INSTALL_HOME="$SANDBOX/home"
 export WETO_CONSOLE_USER="$(id -un)"
@@ -170,6 +187,19 @@ if grep -q "$SANDBOX/home" "$WETO_CHOWN_LOG"; then
 fi
 [ ! -w "$SANDBOX/home/Library/LaunchAgents" ] \
     || fail "домашний каталог остался открытым на запись — проверка записи от root недействительна"
+# Обратная сторона: /Library/LaunchDaemons принадлежит root, пользователь туда писать не может.
+# Plist демона пишет сам root, а не процесс пользователя.
+if grep -q "$SANDBOX/Library" "$WETO_SUDO_LOG"; then
+    fail "системный файл записан от имени пользователя: $(grep "$SANDBOX/Library" "$WETO_SUDO_LOG")"
+fi
+[ "$(grep -c '^sudo ' "$WETO_SUDO_LOG")" = "1" ] \
+    || fail "от имени пользователя пишется не один файл (агент): $(cat "$WETO_SUDO_LOG")"
+grep -q "root:wheel $SANDBOX/Library/LaunchDaemons/" "$WETO_CHOWN_LOG" \
+    || fail "plist демона не отдан root до подмены файла"
+if ls -A "$SANDBOX/Library/LaunchDaemons" | grep -v '^com\.weto\.helper\.plist$' | grep -q .; then
+    fail "в LaunchDaemons остался посторонний файл: $(ls -A "$SANDBOX/Library/LaunchDaemons")"
+fi
+[ "$(/usr/bin/stat -f '%Lp' "$DAEMON_PLIST")" = "644" ] || fail "права plist демона должны быть 644"
 # Временные файлы записи не остаются.
 if ls -A "$SANDBOX/home/Library/LaunchAgents" | grep -v '^com\.weto\.app\.plist$' | grep -q .; then
     fail "в LaunchAgents остался посторонний файл: $(ls -A "$SANDBOX/home/Library/LaunchAgents")"
@@ -302,6 +332,61 @@ if WETO_CONSOLE_USER=root bash scripts/postinstall >/dev/null 2>&1; then
 fi
 direct_calls | grep -qx "bootstrap system $DAEMON_PLIST" \
     || fail "после раннего сбоя демон не поднят обратно"
+
+# --- 2. закрепление не зависит от шагов, которые могут упасть ----------------------
+# У новой сборки приложения новый cdhash, и старое закрепление при уже новом Weto.app
+# отвергало бы его навсегда: демон принял бы только прежнюю сборку. Поэтому cdhash
+# закрепляется сразу после проверки бинарника, до шагов, зависящих от пользователя
+# и от launchd; любой ранний сбой оставляет закрепление уже новым.
+echo "=== ранний сбой: закрепление уже новое ==="
+NEW_HASH="0123456789abcdef0123456789abcdef01234567"
+reset_logs
+if WETO_CDHASH="$NEW_HASH" WETO_CONSOLE_USER=root bash scripts/postinstall >/dev/null 2>&1; then
+    fail "postinstall не упал без пользователя графического сеанса (закрепление)"
+fi
+[ "$(cat "$PIN")" = "$NEW_HASH" ] \
+    || fail "ранний сбой (нет пользователя) оставил старое закрепление: $(cat "$PIN")"
+
+NEWER_HASH="fedcba9876543210fedcba9876543210fedcba98"
+reset_logs
+if WETO_CDHASH="$NEWER_HASH" WETO_INSTALL_HOME="$SANDBOX/нет-такого-дома" bash scripts/postinstall >/dev/null 2>&1; then
+    fail "postinstall не упал без домашнего каталога"
+fi
+[ "$(cat "$PIN")" = "$NEWER_HASH" ] \
+    || fail "ранний сбой (нет HOME) оставил старое закрепление: $(cat "$PIN")"
+
+LAST_HASH="00112233445566778899aabbccddeeff00112233"
+reset_logs
+export WETO_LAUNCHCTL_FAIL_BOOTSTRAP_GUI=1
+if WETO_CDHASH="$LAST_HASH" bash scripts/postinstall >/dev/null 2>&1; then
+    fail "postinstall не упал при отказе bootstrap агента"
+fi
+unset WETO_LAUNCHCTL_FAIL_BOOTSTRAP_GUI
+[ "$(cat "$PIN")" = "$LAST_HASH" ] \
+    || fail "отказ bootstrap агента оставил старое закрепление: $(cat "$PIN")"
+
+# --- 1. сбой записи не глотается ----------------------------------------------------
+# Раньше `write_if_changed … || true` гасил и «не менялся», и «не записался»: свежая
+# установка падала позже и далеко от причины, а при обновлении старый plist оставался
+# навсегда. Теперь это разные коды, и сбой записи прерывает установку.
+echo "=== сбой записи файла: установка прерывается ==="
+reset_logs
+if WETO_INSTALL_ROOT="$SANDBOX/moved" WETO_SUDO_FAIL=1 bash scripts/postinstall >/dev/null 2>&1; then
+    fail "postinstall не упал, хотя агент записать не удалось (сбой записи проглочен)"
+fi
+# Файл демона: каталог закрыт на запись для самого процесса — root-запись не удалась.
+if [ "$(id -u)" != "0" ]; then
+    DAEMON_BACKUP="$(cat "$DAEMON_PLIST")"
+    rm -f "$DAEMON_PLIST"
+    chmod u-w "$SANDBOX/Library/LaunchDaemons"
+    reset_logs
+    if bash scripts/postinstall >/dev/null 2>&1; then
+        chmod u+w "$SANDBOX/Library/LaunchDaemons"
+        fail "postinstall не упал, хотя plist демона записать не удалось (сбой записи проглочен)"
+    fi
+    chmod u+w "$SANDBOX/Library/LaunchDaemons"
+    printf '%s\n' "$DAEMON_BACKUP" > "$DAEMON_PLIST"
+fi
 
 # Успешная установка trap'ом ничего лишнего не делает: демон загружен ровно один раз.
 reset_logs

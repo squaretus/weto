@@ -51,7 +51,15 @@ check "LaunchDaemon демона" 'LaunchDaemons/com.weto.helper.plist' \
 check "бинарник демона" 'PrivilegedHelperTools/com.weto.helper' \
     "$CONFIGURATION" 'daemonBinaryPath: "/Library/PrivilegedHelperTools/'
 check "рабочий каталог демона" '/var/db/weto' \
-    "$CONFIGURATION" 'additionalUninstallPaths: \["/var/db/weto"\]'
+    "$CONFIGURATION" '^ +"/var/db/weto",$'
+# Журнал демона и его прежний файл: ротация оставляет `.1`, и снимать надо оба.
+check "журнал демона" 'Logs/weto-helper\.log$' \
+    "$CONFIGURATION" '^ +"/Library/Logs/weto-helper\.log",$'
+check "прежний журнал демона" 'weto-helper.log.1' \
+    "$CONFIGURATION" '^ +"/Library/Logs/weto-helper\.log\.1",$'
+# Путь журнала в конфигурации — тот, что демон пишет и что здесь снимается.
+grep -q 'logFilePath: "/Library/Logs/weto-helper.log"' "$CONFIGURATION" \
+    || fail "путь журнала демона в конфигурации разошёлся со скриптом удаления"
 check "само приложение" '/Applications/Weto.app' \
     "$CONFIGURATION" 'installedAppPath: "/Applications/Weto.app"'
 check "чек установки пакета" 'pkgutil --forget' \

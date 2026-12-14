@@ -30,7 +30,8 @@ for bundle in "$BUILD_DIR"/*.bundle; do
 done
 
 # Hardened runtime, как в релизной сборке: см. комментарий в build.sh.
-if ! codesign --force --sign - --deep --options runtime "$OUT/Weto.app"; then
+if ! codesign --force --sign - --deep --options runtime \
+              --entitlements Resources/Weto.entitlements "$OUT/Weto.app"; then
     echo "✗ ad-hoc подпись Weto.app не удалась" >&2
     exit 1
 fi

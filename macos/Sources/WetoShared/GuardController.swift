@@ -36,6 +36,9 @@ final class GuardController {
     private let onCheck: (CheckEvent) -> Void
     /// `nil` гасит показания: устаревшие адрес и страна на экране читаются как «я всё ещё под VPN».
     private let onReport: (GeoProbeReport?) -> Void
+    /// Отчёт пробы, чьё чтение запоминать нельзя (ipinfo назвал не тот адрес, что сервисы):
+    /// он нужен только ради трасс — адрес и страна из него ни на экран, ни в журнал не идут.
+    private let onTraceOnlyReport: (GeoProbeReport) -> Void
     /// Итог последней проверки адреса; `nil` гасит его вместе с показаниями.
     private let onAddressCheck: (AddressCheckReport?) -> Void
     /// Конец проверки целиком — после применения ответа. Кто ждёт её (`weto check`),
@@ -118,6 +121,7 @@ final class GuardController {
         vpnAppStatus: @escaping () -> VPNAppStatus,
         onPhase: @escaping (GuardPhase, GuardEffect, VerdictOrigin?) -> Void,
         onReport: @escaping (GeoProbeReport?) -> Void,
+        onTraceOnlyReport: @escaping (GeoProbeReport) -> Void = { _ in },
         onAddressCheck: @escaping (AddressCheckReport?) -> Void = { _ in },
         onCheckFinished: @escaping (Date) -> Void = { _ in },
         onCheck: @escaping (CheckEvent) -> Void = { _ in }
@@ -134,6 +138,7 @@ final class GuardController {
         self.vpnAppStatus = vpnAppStatus
         self.onPhase = onPhase
         self.onReport = onReport
+        self.onTraceOnlyReport = onTraceOnlyReport
         self.onCheck = onCheck
 
         // Источник потолка один — настройки, в том числе для машины, переданной
@@ -563,8 +568,10 @@ final class GuardController {
         if let groups = address.ipinfoDisagreement(ipinfoAddress: ipinfoAddress) {
             note(report, addressTraces: addressTraces, trigger: trigger, outcome: .failed,
                  fingerprint: fingerprint, milliseconds: durationMilliseconds, disagreement: groups)
-            // Отчёт остаётся для попапа и журнала: трасса ipinfo объясняет расхождение.
-            onReport(report)
+            // Отчёт отдаётся ради трасс: трасса ipinfo объясняет расхождение. Само чтение B
+            // не запоминается нигде, в том числе в показаниях: иначе попап и записи эпизода
+            // называли бы адрес и страну, про которые решения нет.
+            onTraceOnlyReport(report)
             applyDisagreement(groups, fingerprint: fingerprint)
             return
         }

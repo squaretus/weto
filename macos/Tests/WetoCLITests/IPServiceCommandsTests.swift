@@ -250,7 +250,11 @@ final class IPServiceCommandsTests: XCTestCase {
 
         XCTAssertEqual(h.run("ipservice test myip"), ExitCode.success, all)
         XCTAssertTrue(h.output.lines.contains("Адрес 203.0.113.28 совпадает с текущим адресом выхода"))
-        XCTAssertEqual(h.ipServer.requests.last?.headers["X-One"], "hidden")
+        // Адрес выхода спрашивают geojs и myip параллельно, и «последний» запрос от гонки
+        // зависит: проверяются все запросы именно к проверяемому сервису.
+        let toService = h.ipServer.requests.filter { $0.url == myip }
+        XCTAssertFalse(toService.isEmpty, "сервис не спрашивали")
+        XCTAssertTrue(toService.allSatisfy { $0.headers["X-One"] == "hidden" }, "\(toService)")
 
         XCTAssertEqual(h.run("ipservice test nothing"), ExitCode.failure)
         XCTAssertTrue(h.output.errors.last?.contains("Такого сервиса нет") ?? false)

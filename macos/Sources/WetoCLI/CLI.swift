@@ -94,7 +94,7 @@ struct CLIEnvironment {
             sudoUID: isRoot ? ProcessInfo.processInfo.environment["SUDO_UID"].flatMap { uid_t($0) } : nil,
             sudoUser: isRoot ? ProcessInfo.processInfo.environment["SUDO_USER"] : nil,
             updateSource: UpdateSource(
-                fetcher: URLSessionHTTPFetcher(timeout: 60), currentVersion: CommandParser.version
+                fetcher: UpdateSource.liveFetcher(), currentVersion: CommandParser.version
             ),
             ipChecker: IPChecker(),
             makeProbe: { settings in

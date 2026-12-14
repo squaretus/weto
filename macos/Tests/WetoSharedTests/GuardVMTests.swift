@@ -4199,9 +4199,9 @@ extension GuardVMTests {
 
     // MARK: - Сервисы адреса
 
-    private func reading(ip: String, confirmed: String? = "KZ") -> GeoOutcome {
+    private func reading(ip: String, confirmed: String? = "KZ", primary: String = "KZ") -> GeoOutcome {
         .resolved(GeoReading(
-            ip: ip, primaryCountry: "KZ", confirmedCountry: confirmed,
+            ip: ip, primaryCountry: primary, confirmedCountry: confirmed,
             confirmSource: confirmed == nil ? nil : .freeipapi
         ))
     }
@@ -4728,6 +4728,56 @@ extension GuardVMTests {
         XCTAssertEqual(h.signaler.batches.last?.signal, .resume)
         let after = await h.probe.starts()
         XCTAssertEqual(after, 2, "запомненное чтение осталось прежним")
+    }
+
+    /// Чтение B не запоминается и в показаниях: ни попап, ни запись эпизода не называют ни адрес B,
+    /// ни страну B — они описывают прежнее чтение. Адрес B виден только отдельной группой
+    /// расхождения, трассы ipinfo остаются в отчёте.
+    func test_the_ipinfo_reading_of_a_disagreement_reaches_neither_the_popup_nor_the_episode() async {
+        let h = makeDelayedHarness(snapshot: healthySnapshot())
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: geoOutcome())
+        await h.vm.awaitPendingProbe()
+
+        h.checker.mode = .address(Self.servicesSay)
+        h.vm.handle(.geoSchedule)
+        await h.probe.waitUntilStarted(atLeast: 2)
+        await h.probe.resumeFirst(with: reading(ip: Self.ipinfoSays, confirmed: "DE", primary: "DE"))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertEqual(h.vm.phase.pausedReason?.displayText, Self.disagreementText)
+        XCTAssertEqual(h.vm.lastReading?.ip, "203.0.113.28", "в показаниях прежнее чтение")
+        XCTAssertEqual(h.vm.lastReading?.primaryCountry, "KZ")
+        XCTAssertEqual(
+            h.vm.lastReport?.traces.map(\.service).contains("ipinfo"), true, "трассы ipinfo остались в отчёте"
+        )
+
+        let popup = StatusPresentation.lines(
+            for: h.vm.phase, report: h.vm.lastReport, addressCheck: h.vm.lastAddressCheck,
+            reading: h.vm.lastReading
+        )
+        XCTAssertFalse(popup.contains { $0.value.contains("DE") }, "страна B в попапе: \(popup)")
+
+        let events = h.log.events
+        XCTAssertFalse(events.isEmpty)
+        XCTAssertEqual(Set(events.compactMap(\.ip)), ["203.0.113.28"], "адрес B в записях эпизода")
+        XCTAssertEqual(Set(events.compactMap(\.country)), ["KZ"], "страна B в записях эпизода")
+        XCTAssertFalse(events.contains { $0.confirmedCountry == "DE" })
+    }
+
+    /// Холодный старт: прежнего чтения нет, и чтение B его не заменяет — показаний нет вовсе.
+    func test_a_cold_start_disagreement_leaves_no_reading_to_show() async {
+        let h = makeDelayedHarness(snapshot: healthySnapshot())
+        h.checker.mode = .address(Self.servicesSay)
+        h.vm.handle(.networkPath)
+        await h.probe.waitUntilStarted()
+        await h.probe.resumeFirst(with: reading(ip: Self.ipinfoSays, confirmed: "DE", primary: "DE"))
+        await h.vm.awaitPendingProbe()
+
+        XCTAssertNil(h.vm.lastReading)
+        XCTAssertNil(h.log.events.compactMap(\.ip).first)
+        XCTAssertNil(h.log.events.compactMap(\.country).first)
     }
 
     /// Дальше обычный цикл: проверка адреса и полная проба повторяются, пока ipinfo расходится;

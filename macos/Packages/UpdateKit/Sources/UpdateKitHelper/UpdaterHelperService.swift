@@ -56,15 +56,10 @@ public final class UpdaterHelperService: NSObject, NSXPCListenerDelegate, Update
                 logger.log("пакет проверен, запускаю установку")
                 try installer.install(atPath: path)
                 logger.log("установка завершена")
-                // Закрепление обновляет и postinstall пакета; здесь страховка на случай,
-                // если он не отработал, а приложение уже заменено.
-                do {
-                    try pin.pinInstalledApp()
-                    logger.log("cdhash установленного приложения закреплён")
-                } catch {
-                    logger.error("cdhash приложения не закреплён: \(error.localizedDescription)")
-                }
             },
+            // Закрепление обновляет и postinstall пакета; демон закрепляет сам при любом
+            // исходе установщика — на случай, если скрипты упали, а приложение уже заменено.
+            pinInstalledApp: { try pin.pinInstalledApp() },
             log: { logger.error($0) }
         )
         super.init()

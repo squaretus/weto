@@ -52,6 +52,20 @@ final class UpdateTests: XCTestCase {
         XCTAssertFalse(CLIUpdate.isTrustedAssetURL("https://github.com@evil.example/squaretus/weto/releases/download/v1/x", file: "x"))
     }
 
+    /// Скачивание идёт только за перенаправлением на хосты доставки GitHub — тем же правилом,
+    /// что у демона приложения. Иначе исполняемый файл мог бы прийти с любого хоста из `Location`.
+    func test_the_update_download_follows_redirects_only_to_github_delivery_hosts() {
+        let policy = UpdateSource.redirectPolicy
+        XCTAssertTrue(policy.allows(URL(string: "https://objects.githubusercontent.com/x")))
+        XCTAssertTrue(policy.allows(URL(string: "https://release-assets.githubusercontent.com/x")))
+        XCTAssertTrue(policy.allows(URL(string: "https://github.com/squaretus/weto/x")))
+        XCTAssertFalse(policy.allows(URL(string: "https://evil.example/x")))
+        XCTAssertFalse(policy.allows(URL(string: "http://objects.githubusercontent.com/x")), "только https")
+        XCTAssertFalse(policy.allows(URL(string: "https://objects.githubusercontent.com.evil.example/x")))
+        XCTAssertFalse(policy.allows(URL(string: "https://user@objects.githubusercontent.com/x")))
+        XCTAssertFalse(policy.allows(nil))
+    }
+
     /// Ключ по умолчанию — ключ релизов из конфигурации обновления.
     func test_the_default_key_is_the_release_key() {
         XCTAssertEqual(UpdateSource(fetcher: h.releases, currentVersion: "0.2.0").publicKey,

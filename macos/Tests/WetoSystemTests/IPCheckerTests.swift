@@ -93,7 +93,7 @@ final class IPCheckerTests: XCTestCase {
         XCTAssertEqual(readings[0].trace?.httpStatus, 401, "код отказа в трассе")
     }
 
-    /// Ответ 3xx приходит от `URLSessionHTTPFetcher(followRedirects: false)` как `HTTPFetchError`:
+    /// Ответ 3xx приходит от `URLSessionHTTPFetcher(redirectPolicy: .refuse)` как `HTTPFetchError`:
     /// читается тем же отказом по коду, что и 4xx.
     func test_a_redirect_answer_is_an_http_refusal() async {
         let fetcher = ScriptedFetcher(["https://a.example/ip": .body("", status: 301)])

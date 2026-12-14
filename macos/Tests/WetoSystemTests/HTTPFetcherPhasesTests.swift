@@ -145,7 +145,7 @@ final class HTTPFetcherPhasesTests: XCTestCase {
     func test_a_fetcher_that_does_not_follow_redirects_reports_the_3xx_and_never_calls_the_target() async throws {
         let pair = try redirectingPair()
         defer { pair.close() }
-        let fetcher = URLSessionHTTPFetcher(timeout: 2, followRedirects: false)
+        let fetcher = URLSessionHTTPFetcher(timeout: 2, redirectPolicy: .refuse)
 
         do {
             _ = try await fetcher.fetch(
@@ -157,6 +157,45 @@ final class HTTPFetcherPhasesTests: XCTestCase {
         }
         try await Task.sleep(nanoseconds: 300_000_000)
         XCTAssertFalse(pair.targetReached(), "до адреса из Location запрос не дошёл")
+    }
+
+    /// `weto update` скачивает ассеты релиза: перенаправление допустимо только на хосты
+    /// доставки GitHub, на любой другой адрес из `Location` запрос не идёт.
+    func test_a_selective_policy_does_not_follow_a_redirect_it_rejects() async throws {
+        let pair = try redirectingPair()
+        defer { pair.close() }
+        let asked = ReachedFlag()
+        let fetcher = URLSessionHTTPFetcher(timeout: 2, redirectPolicy: .only { _ in
+            asked.set()
+            return false
+        })
+
+        do {
+            _ = try await fetcher.fetch(
+                from: URL(string: "http://127.0.0.1:\(pair.originPort)/")!, headers: [:]
+            )
+            XCTFail("перенаправление на недоверенный адрес — отказ по коду")
+        } catch let failure as HTTPFetchError {
+            XCTAssertEqual(failure.statusCode, 301)
+        }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertTrue(asked.value, "политике показан адрес из Location")
+        XCTAssertFalse(pair.targetReached(), "до недоверенного адреса запрос не дошёл")
+    }
+
+    func test_a_selective_policy_follows_a_redirect_it_accepts() async throws {
+        let pair = try redirectingPair()
+        defer { pair.close() }
+        let fetcher = URLSessionHTTPFetcher(timeout: 2, redirectPolicy: .only { url in
+            url.host == "127.0.0.1"
+        })
+
+        let answer = try await fetcher.fetch(
+            from: URL(string: "http://127.0.0.1:\(pair.originPort)/")!, headers: [:]
+        )
+
+        XCTAssertEqual(answer.statusCode, 200)
+        XCTAssertTrue(pair.targetReached())
     }
 
     /// Пробы ipinfo и подтверждения перенаправлениям следуют как и раньше.

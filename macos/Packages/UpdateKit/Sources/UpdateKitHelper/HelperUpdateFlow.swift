@@ -22,6 +22,8 @@ public struct HelperUpdateFlow: Sendable {
         @escaping @Sendable (Result<String, Error>) -> Void
     ) -> Void
     public typealias Installing = @Sendable (String) throws -> Void
+    /// Закрепление cdhash установленного приложения (`ClientPin.pinInstalledApp`).
+    public typealias Pinning = @Sendable () throws -> Void
     public typealias Logging = @Sendable (String) -> Void
 
     private let configuration: UpdateFeedConfiguration
@@ -30,6 +32,7 @@ public struct HelperUpdateFlow: Sendable {
     private let fetch: Fetching
     private let download: Downloading
     private let install: Installing
+    private let pinInstalledApp: Pinning
     private let log: Logging
 
     public init(
@@ -39,6 +42,7 @@ public struct HelperUpdateFlow: Sendable {
         fetch: @escaping Fetching,
         download: @escaping Downloading,
         install: @escaping Installing,
+        pinInstalledApp: @escaping Pinning = {},
         log: @escaping Logging = { _ in }
     ) {
         self.configuration = configuration
@@ -47,6 +51,7 @@ public struct HelperUpdateFlow: Sendable {
         self.fetch = fetch
         self.download = download
         self.install = install
+        self.pinInstalledApp = pinInstalledApp
         self.log = log
     }
 
@@ -174,15 +179,37 @@ public struct HelperUpdateFlow: Sendable {
                     }
 
                     state.beginInstalling()
+                    let installFailure: Error?
                     do {
                         try install(path)
-                        state.finish(failure: nil)
+                        installFailure = nil
                     } catch {
-                        fail("Установка не удалась: \(error.localizedDescription)")
+                        installFailure = error
+                    }
+
+                    // Закрепление при любом исходе установщика: скрипты пакета могли упасть
+                    // уже после того, как payload лёг, и тогда закрепление осталось бы
+                    // от прежнего приложения — демон отверг бы новое навсегда.
+                    repin()
+
+                    if let installFailure {
+                        fail("Установка не удалась: \(installFailure.localizedDescription)")
+                    } else {
+                        state.finish(failure: nil)
                     }
                 }
             }
         )
+    }
+
+    /// Сбой закрепления не подменяет исход установки: он только в журнале демона.
+    private func repin() {
+        do {
+            try pinInstalledApp()
+            log("cdhash установленного приложения закреплён")
+        } catch {
+            log("cdhash приложения не закреплён: \(error.localizedDescription)")
+        }
     }
 
     /// Провал после ответа клиенту: он узнаёт о нём опросом, а в журнал демона

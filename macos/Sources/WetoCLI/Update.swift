@@ -260,6 +260,17 @@ struct UpdateSource: Sendable {
     var publicKey: String = WetoUpdate.configuration.releaseSigningPublicKey
     var latestURL: URL = CLIUpdate.latestReleaseURL
 
+    /// Перенаправления — только на хосты доставки GitHub, как у демона приложения
+    /// (`ReleasePackageURL`): бинарник, который `weto update` поставит под root,
+    /// не должен прийти с хоста из чужого `Location`.
+    static let redirectPolicy: URLSessionHTTPFetcher.RedirectPolicy =
+        .only { ReleasePackageURL.isTrustedRedirect($0) }
+
+    /// Сеть для `weto update`: таймаут на скачивание архива и перенаправления только доверенные.
+    static func liveFetcher() -> HTTPFetching {
+        URLSessionHTTPFetcher(timeout: 60, redirectPolicy: redirectPolicy)
+    }
+
     /// GitHub отвечает 403 на запрос без `User-Agent`.
     private var userAgent: String { "weto/\(currentVersion)" }
 

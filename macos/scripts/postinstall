@@ -49,6 +49,31 @@ if [ ! -x "$BIN" ]; then
     exit 1
 fi
 
+# Закрепление клиента XPC. cdhash берётся у приложения, которое установлено сейчас:
+# у каждой сборки он свой, поэтому пишется на каждой установке. Значение уходит
+# в требование подписи демона — формат проверяется, а не принимается на веру.
+#
+# Закрепляется сразу после проверки бинарника, до шагов, зависящих от пользователя
+# и от launchd: любой более поздний сбой (нет пользователя сеанса, нет HOME, отказ
+# bootstrap) иначе оставлял бы старое закрепление при уже новом Weto.app, и демон
+# отвергал бы новое приложение навсегда — перезакрепляет его только сам демон
+# после успешного `installer`.
+CDHASH="$("$CODESIGN" -d --verbose=4 "$APP" 2>&1 | /usr/bin/awk -F= '/^CDHash=/ { print $2; exit }')"
+if ! [[ "$CDHASH" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "Не удалось получить cdhash установленного приложения $APP: «$CDHASH»" >&2
+    exit 1
+fi
+
+/bin/mkdir -p "$PIN_DIR"
+/bin/chmod 700 "$PIN_DIR"
+"$CHOWN" root:wheel "$PIN_DIR"
+
+PIN_TMP="$(/usr/bin/mktemp "$PIN_DIR/.client-cdhash.XXXXXX")"
+printf '%s\n' "$CDHASH" > "$PIN_TMP"
+/bin/chmod 600 "$PIN_TMP"
+"$CHOWN" root:wheel "$PIN_TMP"
+/bin/mv -f "$PIN_TMP" "$PIN"
+
 CONSOLE_USER="${WETO_CONSOLE_USER:-$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || echo "")}"
 if [ -z "$CONSOLE_USER" ] || [ "$CONSOLE_USER" = "root" ]; then
     echo "Не найден пользователь графического сеанса — автозапуск настроить некому" >&2
@@ -82,10 +107,17 @@ as_user() {
 # разрешение на фоновую работу заново — после каждого обновления. Содержимое
 # у обновления совпадает всегда: путь к бинарнику от версии не зависит.
 #
-# Возвращает 0, если файл переписан, и 1, если он и так был верным.
+# Третий аргумент — кто пишет: `user` (файл в домашнем каталоге пользователя)
+# или `root` (системный файл: /Library/LaunchDaemons принадлежит root, и процесс
+# пользователя туда писать не может).
+#
+# Возвращает 0, если файл переписан, 1, если он и так был верным, и 2, если запись
+# не удалась. Различать 1 и 2 обязан вызывающий: `|| true` на обоих сразу прятал сбой,
+# и установка падала позже и далеко от причины либо оставляла старый файл навсегда.
 write_if_changed() {
     local path="$1"
     local content="$2"
+    local owner="$3"
 
     # Обе стороны сравнения проходят через подстановку команды: она снимает
     # хвостовые переводы строки одинаково и с файла, и с образца. Прямое
@@ -94,15 +126,59 @@ write_if_changed() {
         return 1
     fi
 
-    write_user_file "$path" "$content"
+    case "$owner" in
+        user) write_user_file "$path" "$content" || return 2 ;;
+        root) write_root_file "$path" "$content" || return 2 ;;
+        *)    return 2 ;;
+    esac
     return 0
 }
 
-# Запись от имени пользователя: каталог (если его нет), временный файл рядом
-# и атомарная подмена. Временный файл убирается, что бы ни случилось.
+# Вызывает write_if_changed и превращает код 2 в остановку установки.
+# Через `$?` вне `if`, чтобы `set -e` не гасился контекстом условия.
+install_file() {
+    local path="$1"
+    local rc=0
+    write_if_changed "$@" || rc=$?
+    if [ "$rc" -ge 2 ]; then
+        echo "Не удалось записать $path — установка прервана" >&2
+        exit 1
+    fi
+    return 0
+}
+
+# Запись от root: временный файл в том же каталоге, владелец и права до подмены,
+# затем атомарный `mv`. Каталог принадлежит root, ссылкой его пользователь подменить
+# не может. Временный файл убирается, что бы ни случилось.
+write_root_file() {
+    local path="$1"
+    local content="$2"
+    local dir tmp
+
+    dir="$(/usr/bin/dirname "$path")"
+    /bin/mkdir -p "$dir" || return 1
+    tmp="$(/usr/bin/mktemp "$dir/.weto-daemon.XXXXXX")" || return 1
+    if printf '%s' "$content" > "$tmp" \
+        && /bin/chmod 644 "$tmp" \
+        && "$CHOWN" root:wheel "$tmp" \
+        && /bin/mv -f "$tmp" "$path"; then
+        return 0
+    fi
+    /bin/rm -f "$tmp"
+    return 1
+}
+
+# Запись от имени пользователя, только в его домашний каталог: каталог
+# (если его нет), временный файл рядом и атомарная подмена. Временный файл
+# убирается, что бы ни случилось.
 write_user_file() {
     local path="$1"
     local content="$2"
+
+    case "$path" in
+        "$HOME_DIR"/*) ;;
+        *) echo "Пользователь не пишет вне своего домашнего каталога: $path" >&2; return 1 ;;
+    esac
 
     as_user /bin/bash -c '
         set -e
@@ -136,7 +212,7 @@ PLIST_EOF
 # Агент живёт ровно там, где им управляют приложение и деинсталлятор:
 # в домашнем каталоге пользователя. Системный /Library/LaunchAgents прежних
 # версий приложение не видело — тумблер врал, а удаление было неполным.
-write_if_changed "$PLIST" "$AGENT_CONTENT" || true
+install_file "$PLIST" "$AGENT_CONTENT" user
 
 # Остаток прежней установки: системный агент поднимал бы вторую копию приложения.
 if [ -f "$LEGACY_PLIST" ]; then
@@ -190,31 +266,13 @@ PLIST_EOF
 
 # Демон в payload пакета не входит своим plist: installer перезаписывал бы файл
 # на каждом обновлении мимо проверки выше, и BTM заводил бы новую запись.
-/bin/mkdir -p "$(dirname "$HELPER_PLIST")"
-write_if_changed "$HELPER_PLIST" "$HELPER_CONTENT" || true
+# Plist демона пишет root: /Library/LaunchDaemons принадлежит ему, и процесс
+# пользователя туда писать не может.
+install_file "$HELPER_PLIST" "$HELPER_CONTENT" root
 
 "$CHOWN" root:wheel "$HELPER" "$HELPER_PLIST"
 /bin/chmod 755 "$HELPER"
 /bin/chmod 644 "$HELPER_PLIST"
-
-# Закрепление клиента XPC. cdhash берётся у приложения, которое установлено сейчас:
-# у каждой сборки он свой, поэтому пишется на каждой установке. Значение уходит
-# в требование подписи демона — формат проверяется, а не принимается на веру.
-CDHASH="$("$CODESIGN" -d --verbose=4 "$APP" 2>&1 | /usr/bin/awk -F= '/^CDHash=/ { print $2; exit }')"
-if ! [[ "$CDHASH" =~ ^[0-9a-f]{40}$ ]]; then
-    echo "Не удалось получить cdhash установленного приложения $APP: «$CDHASH»" >&2
-    exit 1
-fi
-
-/bin/mkdir -p "$PIN_DIR"
-/bin/chmod 700 "$PIN_DIR"
-"$CHOWN" root:wheel "$PIN_DIR"
-
-PIN_TMP="$(/usr/bin/mktemp "$PIN_DIR/.client-cdhash.XXXXXX")"
-printf '%s\n' "$CDHASH" > "$PIN_TMP"
-/bin/chmod 600 "$PIN_TMP"
-"$CHOWN" root:wheel "$PIN_TMP"
-/bin/mv -f "$PIN_TMP" "$PIN"
 
 # Право на удаление: правило «администратор». Пароль спрашивает клиент, а демон
 # проверяет право сам. Не вышло зарегистрировать — это не повод ронять установку,

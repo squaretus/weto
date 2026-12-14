@@ -36,7 +36,7 @@ public struct IPChecker: IPChecking {
     /// Без перенаправлений: заголовки запроса бывают секретными, и уходить с ним на чужой хост нельзя.
     public init(
         fetcher: HTTPFetching = URLSessionHTTPFetcher(
-            timeout: Constants.geoRequestTimeoutSeconds, followRedirects: false
+            timeout: Constants.geoRequestTimeoutSeconds, redirectPolicy: .refuse
         )
     ) {
         self.fetcher = fetcher

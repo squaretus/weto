@@ -46,4 +46,16 @@ final class WetoUpdateConfigurationTests: XCTestCase {
         XCTAssertEqual(configuration.uninstallRightName, "com.weto.helper.uninstall")
         XCTAssertEqual(configuration.logFilePath, "/Library/Logs/weto-helper.log")
     }
+
+    /// Журнал демона и его прежний файл ротации лежат вне receipt пакета и снимаются
+    /// при удалении явно: иначе остались бы под root.
+    func test_the_uninstall_removes_the_helper_log_and_its_rotated_file() {
+        let configuration = WetoUpdate.configuration
+
+        let log = configuration.logFilePath ?? ""
+        XCTAssertFalse(log.isEmpty)
+        XCTAssertTrue(configuration.additionalUninstallPaths.contains(log))
+        XCTAssertTrue(configuration.additionalUninstallPaths.contains(log + ".1"))
+        XCTAssertTrue(configuration.additionalUninstallPaths.contains("/var/db/weto"))
+    }
 }

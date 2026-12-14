@@ -21,6 +21,9 @@ final class ReleaseSignatureFixtureTests: XCTestCase {
         let key: String
         let tamper: String?
         let asset: String
+        /// Свои `sums` и `signature` случая заменяют общие поля фикстуры.
+        let sums: String?
+        let signature: String?
         let expect: Expect
 
         struct Expect: Decodable {
@@ -48,8 +51,10 @@ final class ReleaseSignatureFixtureTests: XCTestCase {
         XCTAssertFalse(fixture.cases.isEmpty, "фикстура пуста — файл не найден или испорчен")
 
         for item in fixture.cases {
-            var sums = try XCTUnwrap(Data(base64Encoded: fixture.sums))
-            var signature = try XCTUnwrap(Data(base64Encoded: fixture.signature))
+            var sums = try XCTUnwrap(Data(base64Encoded: item.sums ?? fixture.sums), "случай «\(item.name)»")
+            var signature = try XCTUnwrap(
+                Data(base64Encoded: item.signature ?? fixture.signature), "случай «\(item.name)»"
+            )
 
             switch item.tamper {
             case nil: break

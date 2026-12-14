@@ -6,10 +6,11 @@ public enum ReleaseSignatureAssets {
     public static let signature = "SHA256SUMS.sig"
 }
 
-/// Разбор `SHA256SUMS` в формате `sha256sum`: «сумма, два пробела, имя, перевод строки».
+/// Разбор `SHA256SUMS` в формате `sha256sum`: «сумма, пробел, пробел или `*`, имя».
 ///
 /// Имя сверяется по точному равенству: `Sample-1.0.0.pkg.sig` и `./Sample-1.0.0.pkg`
-/// не являются `Sample-1.0.0.pkg`. Звёздочка перед именем (двоичный режим) допустима.
+/// не являются `Sample-1.0.0.pkg`. Звёздочка вместо второго пробела (двоичный режим) допустима;
+/// строка с одним пробелом не принимается. Имя с двумя разными суммами — отсутствующее.
 public struct ChecksumList: Equatable, Sendable {
 
     private let entries: [(sha256: String, name: String)]
@@ -22,14 +23,17 @@ public struct ChecksumList: Equatable, Sendable {
 
         var parsed: [(sha256: String, name: String)] = []
         for line in text.split(whereSeparator: \.isNewline) {
-            let parts = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
-            guard parts.count == 2 else { continue }
-            let sum = parts[0].lowercased()
-            // Остаток после суммы начинается со второго пробела формата; имя с пробелами
-            // внутри остаётся как есть.
-            var name = String(parts[1].drop(while: { $0 == " " }))
-            if name.hasPrefix("*") { name.removeFirst() }
-            guard sum.count == 64, sum.allSatisfy(\.isHexDigit), !name.isEmpty else { continue }
+            // Ровно формат `sha256sum`: 64 hex, пробел, пробел или `*`, имя. Всё остальное
+            // (один пробел, табуляция) строкой списка не является. Имя — остаток строки
+            // как есть, с пробелами внутри.
+            let characters = Array(line)
+            guard characters.count > 66,
+                  characters[64] == " ",
+                  characters[65] == " " || characters[65] == "*"
+            else { continue }
+            let sum = String(characters[0..<64]).lowercased()
+            let name = String(characters[66...])
+            guard sum.allSatisfy(\.isHexDigit) else { continue }
             parsed.append((sum, name))
         }
         entries = parsed

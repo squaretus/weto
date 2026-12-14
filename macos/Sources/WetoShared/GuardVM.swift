@@ -221,6 +221,7 @@ public final class GuardVM {
             vpnAppStatus: { [weak self] in self?.vpnAppStatus() ?? .notChosen },
             onPhase: { [weak self] phase, effect, origin in self?.apply(phase, effect: effect, origin: origin) },
             onReport: { [weak self] report in self?.receive(report) },
+            onTraceOnlyReport: { [weak self] report in self?.lastReport = report },
             onAddressCheck: { [weak self] check in self?.lastAddressCheck = check },
             onCheckFinished: { [weak self] moment in self?.lastCheckedAt = moment },
             onCheck: { [weak self] check in self?.checkLog.record(check) }

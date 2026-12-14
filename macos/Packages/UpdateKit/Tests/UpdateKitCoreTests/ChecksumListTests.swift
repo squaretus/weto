@@ -33,6 +33,27 @@ final class ChecksumListTests: XCTestCase {
         XCTAssertEqual(list("\(one) *Sample-1.0.0.pkg\n").sha256(forAsset: "Sample-1.0.0.pkg"), one)
     }
 
+    /// Строка — ровно формат `sha256sum`: сумма, пробел, пробел или `*`, имя.
+    /// Один пробел форматом не является, и такая строка не принимается.
+    func test_a_single_space_between_sum_and_name_is_not_accepted() {
+        XCTAssertNil(list("\(one) Sample-1.0.0.pkg\n").sha256(forAsset: "Sample-1.0.0.pkg"))
+    }
+
+    func test_extra_spaces_do_not_leave_a_matching_name() {
+        // Третий пробел — часть имени: « Sample-1.0.0.pkg» не равно «Sample-1.0.0.pkg».
+        XCTAssertNil(list("\(one)   Sample-1.0.0.pkg\n").sha256(forAsset: "Sample-1.0.0.pkg"))
+    }
+
+    func test_a_tab_instead_of_the_space_is_not_accepted() {
+        XCTAssertNil(list("\(one)\t Sample-1.0.0.pkg\n").sha256(forAsset: "Sample-1.0.0.pkg"))
+        XCTAssertNil(list("\(one) \tSample-1.0.0.pkg\n").sha256(forAsset: "Sample-1.0.0.pkg"))
+    }
+
+    func test_a_line_with_nothing_after_the_marker_is_not_accepted() {
+        XCTAssertNil(list("\(one)  \n").sha256(forAsset: ""))
+        XCTAssertNil(list("\(one) *\n").sha256(forAsset: ""))
+    }
+
     func test_sum_is_lowercased() {
         let upper = String(repeating: "AB", count: 32)
         let sums = list("\(upper)  Sample-1.0.0.pkg\n")

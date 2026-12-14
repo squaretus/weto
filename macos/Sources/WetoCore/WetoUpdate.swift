@@ -36,8 +36,13 @@ public enum WetoUpdate {
         logSubsystem: "com.weto.helper",
         defaultsSuite: Constants.userDefaultsSuite,
         // Рабочий каталог демона лежит внутри /var/db/weto: без родителя
-        // после удаления остаётся пустой каталог под root.
-        additionalUninstallPaths: ["/var/db/weto"],
+        // после удаления остаётся пустой каталог под root. Журнал демона и его прежний
+        // файл ротации (`.1`) в receipt пакета не входят — без этого остались бы под root.
+        additionalUninstallPaths: [
+            "/var/db/weto",
+            "/Library/Logs/weto-helper.log",
+            "/Library/Logs/weto-helper.log.1",
+        ],
         packageIdentifier: "com.weto.pkg"
     )
 }

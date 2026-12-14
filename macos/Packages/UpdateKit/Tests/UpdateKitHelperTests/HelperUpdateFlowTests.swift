@@ -71,6 +71,7 @@ final class HelperUpdateFlowTests: XCTestCase {
         var downloaded: Data
         var downloadError: Error?
         var installError: Error?
+        var pinError: Error?
     }
 
     private func scenario(_ release: Result<UpdateInfo, Error>? = nil) -> Scenario {
@@ -82,7 +83,8 @@ final class HelperUpdateFlowTests: XCTestCase {
             fetchError: nil,
             downloaded: packageBytes,
             downloadError: nil,
-            installError: nil
+            installError: nil,
+            pinError: nil
         )
     }
 
@@ -111,6 +113,10 @@ final class HelperUpdateFlowTests: XCTestCase {
             install: { path in
                 events.add("install \(path)")
                 if let error = scenario.installError { throw error }
+            },
+            pinInstalledApp: {
+                events.add("pin")
+                if let error = scenario.pinError { throw error }
             },
             log: { events.add("log \($0)") }
         )
@@ -207,9 +213,44 @@ final class HelperUpdateFlowTests: XCTestCase {
         XCTAssertNil(outcome.reply, "ответ «установка начата» уходит до скачивания")
         XCTAssertEqual(
             outcome.events.all.filter { !$0.hasPrefix("log") },
-            ["fetch SHA256SUMS", "fetch SHA256SUMS.sig", "reply", "download", "install \(packagePath!)"]
+            ["fetch SHA256SUMS", "fetch SHA256SUMS.sig", "reply", "download", "install \(packagePath!)", "pin"]
         )
         XCTAssertEqual(outcome.state.current, .idle)
+    }
+
+    // MARK: - Закрепление приложения после установки
+
+    /// Закрепление постинсталла пишется в конце скрипта: упади он раньше, а payload уже
+    /// лёг, закрепление осталось бы от прежнего приложения, и демон отверг бы новое навсегда.
+    /// Поэтому закрепляет и сам демон — при любом исходе установщика.
+    func test_installed_app_is_pinned_again_when_the_installer_failed() {
+        var failing = scenario()
+        failing.installError = Boom(text: "postinstall упал")
+
+        let outcome = run(failing)
+
+        XCTAssertEqual(outcome.state.current.failure, "Установка не удалась: postinstall упал")
+        XCTAssertTrue(outcome.events.contains("pin"), "payload мог лечь, даже если скрипты упали")
+        let order = outcome.events.all.filter { $0.hasPrefix("install") || $0 == "pin" }
+        XCTAssertEqual(order, ["install \(packagePath!)", "pin"], "закрепление — только после установщика")
+    }
+
+    func test_pin_failure_is_logged_and_does_not_replace_the_install_result() {
+        var failing = scenario()
+        failing.pinError = Boom(text: "нет подписи")
+
+        let outcome = run(failing)
+
+        XCTAssertEqual(outcome.state.current, .idle)
+        XCTAssertTrue(outcome.events.all.contains { $0.hasPrefix("log") && $0.contains("нет подписи") })
+    }
+
+    func test_nothing_is_pinned_when_nothing_was_installed() {
+        var failing = scenario()
+        failing.downloadError = Boom(text: "нет сети")
+
+        XCTAssertFalse(run(failing).events.contains("pin"))
+        XCTAssertFalse(run(scenario(.success(info(signatureURL: "")))).events.contains("pin"))
     }
 
     func test_release_without_the_signature_asset_is_not_installed() {

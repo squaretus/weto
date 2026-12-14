@@ -24,7 +24,8 @@ public struct IPServiceRow: Equatable, Identifiable, Sendable {
     public let isRemovable: Bool
 }
 
-/// Тексты карточки: общие с Linux и Windows дословно (`.superpowers/ip-services-spec.md`, §5).
+/// Тексты карточки: дословно те же, что в `linux/crates/weto-core/src/ip_service.rs`
+/// (Linux и Windows берут их оттуда).
 public enum IPServicesCardText {
     public static let consentHint =
         "Сколько сервисов адреса должны назвать один и тот же адрес. "
