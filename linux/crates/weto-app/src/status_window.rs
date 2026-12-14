@@ -167,10 +167,7 @@ pub fn build(app: &gtk4::Application, state: Arc<AppState>) -> ApplicationWindow
             spinner.set_spinning(probing);
             recheck.set_visible(!probing);
 
-            let lines = match &snapshot.report {
-                Some(report) => presentation::status_lines(report, &local_time(report.checked_at)),
-                None => presentation::status_lines_without_report(),
-            };
+            let lines = readout_lines(&snapshot);
             update_readout(&readout, &lines, &shown_lines, &mut readout_values);
             shown_lines = lines;
 
@@ -265,6 +262,23 @@ fn update_banner(view: &BannerView, app: &gtk4::Application, info: UpdateInfo) -
         banner.append(&spinner);
     }
     banner
+}
+
+/// Строки показаний. Пока идёт проверка адреса, говорит она: кто назвал адрес
+/// и когда, а страна — из последней полной пробы (она та же, пока адрес не менялся).
+/// Проверки ещё не было — прежние строки по отчёту пробы.
+fn readout_lines(snapshot: &GuardSnapshot) -> Vec<StatusLine> {
+    if let Some(check) = &snapshot.address_check {
+        return presentation::address_status_lines(
+            snapshot.report.as_ref(),
+            check,
+            &local_time(check.checked_at),
+        );
+    }
+    match &snapshot.report {
+        Some(report) => presentation::status_lines(report, &local_time(report.checked_at)),
+        None => presentation::status_lines_without_report(),
+    }
 }
 
 /// Показания выделяются мышью, поэтому строки не пересоздаются каждый такт:
@@ -497,6 +511,51 @@ mod tests {
             }],
             ..GuardSnapshot::default()
         }
+    }
+
+    /// Проверка адреса говорит первой: кто назвал адрес. Её ещё не было — прежние
+    /// строки, и они не теряют ни адреса «неизвестен», ни отчёта пробы.
+    #[test]
+    fn the_readout_follows_the_address_check_and_falls_back_to_the_probe_report() {
+        use weto_core::ip_service::{AddressCheck, ServiceAnswer};
+
+        let keys = |snapshot: &GuardSnapshot| -> Vec<(String, String)> {
+            readout_lines(snapshot)
+                .into_iter()
+                .map(|line| (line.key, line.value))
+                .collect()
+        };
+
+        let without = keys(&GuardSnapshot::default());
+        assert_eq!(without[0], ("IP".to_string(), "неизвестен".to_string()));
+
+        let checked = GuardSnapshot {
+            address_check: Some(AddressCheck {
+                answers: vec![
+                    ServiceAnswer {
+                        name: "geojs".to_string(),
+                        result: Ok("203.0.113.28".to_string()),
+                    },
+                    ServiceAnswer {
+                        name: "myip".to_string(),
+                        result: Ok("198.51.100.7".to_string()),
+                    },
+                ],
+                traces: Vec::new(),
+                checked_at: UNIX_EPOCH,
+            }),
+            ..GuardSnapshot::default()
+        };
+        let lines = keys(&checked);
+        assert_eq!(
+            lines[..2],
+            [
+                ("IP".to_string(), "203.0.113.28 — geojs".to_string()),
+                (String::new(), "198.51.100.7 — myip".to_string()),
+            ],
+            "второй адрес — со строкой без ключа"
+        );
+        assert_eq!(lines.last().unwrap().0, "Проверено");
     }
 
     fn pill(snapshot: &GuardSnapshot, now: SystemTime) -> PillView {
