@@ -21,5 +21,9 @@ import Foundation
     /// Снимает сам себя: выгружает задание, удаляет свой plist, бинарник
     /// и рабочий каталог. Нужен, потому что приложение работает без прав
     /// и убрать файлы из /Library не может.
-    func uninstallHelper(reply: @escaping (String?) -> Void)
+    ///
+    /// Только с паролем администратора: `authorization` — `AuthorizationExternalForm`
+    /// (32 байта) ссылки, у которой клиент интерактивно получил право на удаление.
+    /// Демон проверяет право сам и без интерактива; нет права — не удаляет ничего.
+    func uninstallHelper(authorization: Data, reply: @escaping (String?) -> Void)
 }

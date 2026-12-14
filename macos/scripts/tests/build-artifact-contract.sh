@@ -47,6 +47,13 @@ pkgutil --expand-full "$PKG" "$WORK/pkg" > /dev/null
 APP_PLIST="$(find "$WORK/pkg" -path '*/Weto.app/Contents/Info.plist' | head -1)"
 [ -n "$APP_PLIST" ] || fail "в payload нет Weto.app/Contents/Info.plist"
 
+# Приложение подписано с hardened runtime: иначе проверка клиента демона по cdhash
+# обходится внедрением библиотеки.
+APP_DIR="$(dirname "$(dirname "$APP_PLIST")")"
+SIGNATURE_INFO="$(codesign -dv --verbose=4 "$APP_DIR" 2>&1)"
+grep -q 'flags=0x[0-9a-f]*(.*runtime' <<< "$SIGNATURE_INFO" \
+    || fail "Weto.app в пакете подписан без hardened runtime"
+
 BUNDLED_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_PLIST")"
 [ "$BUNDLED_VERSION" = "$VERSION" ] \
     || fail "в бандле версия $BUNDLED_VERSION, а собирали $VERSION"

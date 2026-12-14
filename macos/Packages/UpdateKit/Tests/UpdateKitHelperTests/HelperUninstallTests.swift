@@ -2,7 +2,21 @@ import XCTest
 @testable import UpdateKitHelper
 import UpdateKitCore
 
-/// Самоудаление демона.
+private struct StubAuthorizer: UninstallAuthorizing {
+    let allows: Bool
+    func isAuthorized(externalForm: Data) -> Bool { allows }
+}
+
+private final class RecordingAuthorizer: UninstallAuthorizing, @unchecked Sendable {
+    private(set) var received: [Data] = []
+    func isAuthorized(externalForm: Data) -> Bool {
+        received.append(externalForm)
+        return true
+    }
+}
+
+/// Самоудаление демона. Положительный путь с настоящим паролем администратора
+/// автотестом не проверить: он живёт в ручной процедуре.
 final class HelperUninstallTests: XCTestCase {
 
     private var root: URL!
@@ -42,11 +56,13 @@ final class HelperUninstallTests: XCTestCase {
             daemonPlistPath: plist,
             daemonBinaryPath: binary
         )
-        let service = UpdaterHelperService(configuration: configuration)
+        let service = UpdaterHelperService(
+            configuration: configuration, uninstallAuthorizer: StubAuthorizer(allows: true)
+        )
 
         let done = expectation(description: "демон ответил")
         var failure: String?
-        service.uninstallHelper { failure = $0; done.fulfill() }
+        service.uninstallHelper(authorization: Data(count: 32)) { failure = $0; done.fulfill() }
         wait(for: [done], timeout: 5)
 
         XCTAssertNil(failure, "удаление прошло без отказов")
@@ -70,10 +86,12 @@ final class HelperUninstallTests: XCTestCase {
             daemonBinaryPath: try make("com.example.helper"),
             additionalUninstallPaths: [extra]
         )
-        let service = UpdaterHelperService(configuration: configuration)
+        let service = UpdaterHelperService(
+            configuration: configuration, uninstallAuthorizer: StubAuthorizer(allows: true)
+        )
 
         let done = expectation(description: "демон ответил")
-        service.uninstallHelper { _ in done.fulfill() }
+        service.uninstallHelper(authorization: Data(count: 32)) { _ in done.fulfill() }
         wait(for: [done], timeout: 5)
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: extra))
@@ -87,13 +105,73 @@ final class HelperUninstallTests: XCTestCase {
             daemonPlistPath: root.appendingPathComponent("нет.plist").path,
             daemonBinaryPath: root.appendingPathComponent("нет").path
         )
-        let service = UpdaterHelperService(configuration: configuration)
+        let service = UpdaterHelperService(
+            configuration: configuration, uninstallAuthorizer: StubAuthorizer(allows: true)
+        )
 
         let done = expectation(description: "демон ответил")
         var failure: String?
-        service.uninstallHelper { failure = $0; done.fulfill() }
+        service.uninstallHelper(authorization: Data(count: 32)) { failure = $0; done.fulfill() }
         wait(for: [done], timeout: 5)
 
         XCTAssertNil(failure)
+    }
+
+    // MARK: - Пароль администратора
+
+    /// Без подтверждения администратора не удаляется ничего: любой процесс, дошедший
+    /// до демона, иначе снёс бы приложение и службу под root.
+    func test_nothing_is_removed_without_the_administrator_approval() throws {
+        let app = try make("Weto.app", isDirectory: true)
+        let plist = try make("com.weto.helper.plist")
+        let binary = try make("com.weto.helper")
+        let working = try make("updates", isDirectory: true)
+        let configuration = UpdateFeedConfiguration.testing(
+            installedAppPath: app,
+            workingDirectory: working,
+            daemonPlistPath: plist,
+            daemonBinaryPath: binary
+        )
+        let service = UpdaterHelperService(
+            configuration: configuration, uninstallAuthorizer: StubAuthorizer(allows: false)
+        )
+
+        let done = expectation(description: "демон ответил")
+        var failure: String?
+        service.uninstallHelper(authorization: Data(count: 32)) { failure = $0; done.fulfill() }
+        wait(for: [done], timeout: 5)
+
+        XCTAssertEqual(failure, "Удаление отклонено: нет подтверждения администратора")
+        for path in [app, plist, binary, working] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path), "удалён \(path) без пароля")
+        }
+    }
+
+    func test_the_form_from_the_client_is_what_gets_checked() throws {
+        let recorder = RecordingAuthorizer()
+        let configuration = UpdateFeedConfiguration.testing(
+            installedAppPath: root.appendingPathComponent("нет.app").path,
+            workingDirectory: root.appendingPathComponent("нет").path,
+            daemonPlistPath: root.appendingPathComponent("нет.plist").path,
+            daemonBinaryPath: root.appendingPathComponent("нет").path
+        )
+        let service = UpdaterHelperService(configuration: configuration, uninstallAuthorizer: recorder)
+
+        let form = Data((0..<32).map(UInt8.init))
+        let done = expectation(description: "демон ответил")
+        service.uninstallHelper(authorization: form) { _ in done.fulfill() }
+        wait(for: [done], timeout: 5)
+
+        XCTAssertEqual(recorder.received, [form])
+    }
+
+    /// Настоящая проверка не принимает ни пустоту, ни мусор нужной длины.
+    func test_the_system_authorizer_rejects_a_missing_or_forged_form() {
+        let authorizer = SystemUninstallAuthorizer(rightName: "com.example.helper.uninstall")
+
+        XCTAssertFalse(authorizer.isAuthorized(externalForm: Data()))
+        XCTAssertFalse(authorizer.isAuthorized(externalForm: Data(count: 31)))
+        XCTAssertFalse(authorizer.isAuthorized(externalForm: Data(count: 32)))
+        XCTAssertFalse(authorizer.isAuthorized(externalForm: Data(repeating: 0xab, count: 32)))
     }
 }

@@ -12,29 +12,73 @@ final class ReleaseAssetTests: XCTestCase {
         """.utf8)
     }
 
+    private let base = "https://github.com/example/sample/releases/download/v1.2.0"
+
     func test_pkg_asset_url_is_extracted() throws {
         let data = release(assets: """
-        {"name":"Weto-1.2.0.pkg","browser_download_url":"https://github.com/squaretus/weto/releases/download/v1.2.0/Weto-1.2.0.pkg","size":514083}
+        {"name":"Sample-1.2.0.pkg","browser_download_url":"\(base)/Sample-1.2.0.pkg","size":514083}
         """)
 
         let info = try ReleaseParser.parse(data, currentVersion: "1.0.0", configuration: .testing).get()
 
-        XCTAssertEqual(
-            info.downloadURL,
-            "https://github.com/squaretus/weto/releases/download/v1.2.0/Weto-1.2.0.pkg"
-        )
+        XCTAssertEqual(info.downloadURL, "\(base)/Sample-1.2.0.pkg")
         XCTAssertEqual(info.releaseNotes, "описание релиза")
         XCTAssertTrue(info.isNewer)
     }
 
-    func test_non_pkg_assets_are_ignored() throws {
+    func test_other_assets_are_ignored() throws {
         let data = release(assets: """
         {"name":"checksums.txt","browser_download_url":"https://example.com/checksums.txt","size":12},
-        {"name":"Weto-1.2.0.pkg","browser_download_url":"https://github.com/squaretus/weto/releases/download/v1.2.0/Weto-1.2.0.pkg","size":1}
+        {"name":"Sample-1.2.0.pkg","browser_download_url":"\(base)/Sample-1.2.0.pkg","size":1}
         """)
 
         let info = try ReleaseParser.parse(data, currentVersion: "1.0.0", configuration: .testing).get()
-        XCTAssertTrue(info.downloadURL.hasSuffix(".pkg"))
+        XCTAssertEqual(info.downloadURL, "\(base)/Sample-1.2.0.pkg")
+    }
+
+    /// Старый подписанный ассет в новом релизе не должен сойти за новый:
+    /// берётся только имя, построенное из версии тега.
+    func test_a_package_with_another_version_in_the_name_is_not_taken() throws {
+        let data = release(assets: """
+        {"name":"Sample-1.1.0.pkg","browser_download_url":"\(base)/Sample-1.1.0.pkg","size":1}
+        """)
+
+        let info = try ReleaseParser.parse(data, currentVersion: "1.0.0", configuration: .testing).get()
+        XCTAssertTrue(info.downloadURL.isEmpty)
+    }
+
+    func test_the_first_package_by_suffix_is_not_taken_when_the_name_differs() throws {
+        let data = release(assets: """
+        {"name":"Other-1.2.0.pkg","browser_download_url":"\(base)/Other-1.2.0.pkg","size":1},
+        {"name":"Sample-1.2.0.pkg","browser_download_url":"\(base)/Sample-1.2.0.pkg","size":1}
+        """)
+
+        let info = try ReleaseParser.parse(data, currentVersion: "1.0.0", configuration: .testing).get()
+        XCTAssertEqual(info.downloadURL, "\(base)/Sample-1.2.0.pkg")
+    }
+
+    func test_checksums_and_signature_urls_are_extracted() throws {
+        let data = release(assets: """
+        {"name":"Sample-1.2.0.pkg","browser_download_url":"\(base)/Sample-1.2.0.pkg"},
+        {"name":"SHA256SUMS","browser_download_url":"\(base)/SHA256SUMS"},
+        {"name":"SHA256SUMS.sig","browser_download_url":"\(base)/SHA256SUMS.sig"}
+        """)
+
+        let info = try ReleaseParser.parse(data, currentVersion: "1.0.0", configuration: .testing).get()
+
+        XCTAssertEqual(info.checksumsURL, "\(base)/SHA256SUMS")
+        XCTAssertEqual(info.signatureURL, "\(base)/SHA256SUMS.sig")
+    }
+
+    func test_unsigned_release_has_no_checksums_urls() throws {
+        let data = release(assets: """
+        {"name":"Sample-1.2.0.pkg","browser_download_url":"\(base)/Sample-1.2.0.pkg"}
+        """)
+
+        let info = try ReleaseParser.parse(data, currentVersion: "1.0.0", configuration: .testing).get()
+
+        XCTAssertTrue(info.checksumsURL.isEmpty)
+        XCTAssertTrue(info.signatureURL.isEmpty)
     }
 
     func test_release_without_pkg_asset_has_empty_download_url() throws {

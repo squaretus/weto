@@ -46,11 +46,20 @@ fi
 
 # Подпись ad-hoc: Developer ID и нотаризация недоступны осознанно (см. README),
 # но отказ самой подписи скрывать нельзя — иначе на выходе битый бандл.
-if ! codesign --force --sign - --deep "$OUT/_app/Weto.app"; then
+#
+# `--options runtime` — hardened runtime: демон принимает XPC-соединение по cdhash
+# приложения, и без этого флага `DYLD_INSERT_LIBRARIES` внедрял бы чужой код
+# в процесс с «разрешённым» хэшем и обходил проверку.
+if ! codesign --force --sign - --deep --options runtime "$OUT/_app/Weto.app"; then
     echo "✗ ad-hoc подпись Weto.app не удалась" >&2
     exit 1
 fi
-echo "  подпись: ad-hoc (без Developer ID и нотаризации)"
+SIGNATURE_INFO="$(codesign -dv --verbose=4 "$OUT/_app/Weto.app" 2>&1)"
+if ! grep -q 'flags=0x[0-9a-f]*(.*runtime' <<< "$SIGNATURE_INFO"; then
+    echo "✗ Weto.app подписан без hardened runtime — проверка клиента демона обходится внедрением библиотеки" >&2
+    exit 1
+fi
+echo "  подпись: ad-hoc, hardened runtime (без Developer ID и нотаризации)"
 
 ROOT="$OUT/_pkg-root"
 SCRIPTS="$OUT/_pkg-scripts"

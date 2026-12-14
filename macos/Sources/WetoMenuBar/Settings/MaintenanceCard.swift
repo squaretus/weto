@@ -136,6 +136,23 @@ struct MaintenanceCard: View {
 
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
+        // Пароль администратора — до остановки охраны и до первого удаляемого шага:
+        // отказ оставляет Weto работающим и целым. Сняться демон и бандл под root
+        // без подтверждения не могут.
+        let authorization: UninstallApproval?
+        switch coordinator.maintenance.authorizeUninstall() {
+        case .success(let granted):
+            authorization = granted
+        case .failure(let failure):
+            let refusal = NSAlert()
+            refusal.messageText = "Weto не удалён"
+            refusal.informativeText = "\(failure.displayText)\n\nWeto продолжает работу."
+            refusal.alertStyle = .warning
+            refusal.addButton(withTitle: "Закрыть")
+            refusal.runModal()
+            return
+        }
+
         coordinator.stopForTermination()
 
         // И только здесь обязательство «вернуть цели из паузы» исполняет наблюдение,
@@ -154,7 +171,7 @@ struct MaintenanceCard: View {
                 NSApplication.shared.terminate(nil)
                 return
             }
-            removeWeto()
+            removeWeto(authorization: authorization)
         }
     }
 
@@ -220,10 +237,10 @@ struct MaintenanceCard: View {
             .joined(separator: ", ")
     }
 
-    private func removeWeto() {
+    private func removeWeto(authorization: UninstallApproval?) {
         // Приложение не закрывается молча, если что-то не удалилось: иначе
         // пользователь считал бы систему чистой, а следы остались бы на диске.
-        let result = coordinator.maintenance.uninstall()
+        let result = coordinator.maintenance.uninstall(authorization: authorization)
         guard let failureText = result.failureText else {
             NSApplication.shared.terminate(nil)
             return

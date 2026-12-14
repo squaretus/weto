@@ -16,10 +16,10 @@ status=0
 
 # Разрешённые импорты по модулю. Всё остальное — нарушение слоя, даже если
 # компилятор согласен: направление зависимостей здесь важнее удобства.
-check() {
-    local module="$1" allowed="$2"
+check_in() {
+    local module="$1" allowed="$2" directory="$3"
     local actual
-    actual="$(grep -rh '^import ' "Sources/$module" | awk '{print $2}' | sort -u)"
+    actual="$(grep -rh '^import ' "$directory" | awk '{print $2}' | sort -u)"
 
     while read -r name; do
         [ -n "$name" ] || continue
@@ -28,6 +28,17 @@ check() {
             status=1
         fi
     done <<< "$actual"
+}
+
+check() {
+    check_in "$1" "$2" "Sources/$1"
+}
+
+# Пакет обновления: те же правила, только каталог другой. `CryptoKit` разрешён
+# в единственном его таргете — `UpdateKitSignature` (проверка подписи релиза);
+# ни ядро пакета, ни XPC-граница системных фреймворков не знают.
+check_update_kit() {
+    check_in "$1" "$2" "Packages/UpdateKit/Sources/$1"
 }
 
 # Ядро не знает о системе вовсе: ни сети, ни файлов, ни UI. Самая дорогая
@@ -51,6 +62,20 @@ check WetoShared "$(printf '%s\n' AppKit Darwin Foundation Observation SwiftUI U
 # у LaunchDaemon нет GUI-сессии, которую AppKit спрашивал бы. CryptoKit — сумма
 # скачанного обновления, UpdateKitCore — версии и хосты доставки релизов.
 check WetoCLI "$(printf '%s\n' CryptoKit Darwin Foundation UpdateKitCore WetoCore WetoDesign WetoShared WetoSystem)"
+
+check_update_kit UpdateKitCore "$(printf '%s\n' Foundation)"
+check_update_kit UpdateKitXPC "$(printf '%s\n' Foundation)"
+check_update_kit UpdateKitSignature "$(printf '%s\n' CryptoKit Foundation UpdateKitCore)"
+check_update_kit UpdateKitHelper "$(printf '%s\n' Darwin Foundation Security UpdateKitCore UpdateKitSignature UpdateKitXPC os)"
+check_update_kit UpdateKit "$(printf '%s\n' Foundation Observation Security UpdateKitCore UpdateKitXPC)"
+check_update_kit UpdateKitUI "$(printf '%s\n' AppKit SwiftUI UpdateKit UpdateKitCore)"
+
+# CryptoKit в пакете — только в таргете подписи; в ядре и в проекте его
+# по-прежнему нет (кроме терминальной версии, см. выше).
+if grep -rln 'import CryptoKit' Packages/UpdateKit/Sources | grep -v '/UpdateKitSignature/' | grep -q .; then
+    echo "✗ CryptoKit импортирован вне UpdateKitSignature" >&2
+    status=1
+fi
 
 if grep -rn 'UNUserNotificationCenter' Sources/WetoCLI >/dev/null 2>&1; then
     echo "✗ WetoCLI шлёт уведомления рабочего стола — у терминальной версии их нет" >&2

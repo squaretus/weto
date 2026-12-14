@@ -3,19 +3,44 @@ set -euo pipefail
 
 LABEL="com.weto.app"
 HELPER_LABEL="com.weto.helper"
+UNINSTALL_RIGHT="com.weto.helper.uninstall"
 
 # Швы установки. В бою все переменные пустые или указывают на системные утилиты;
 # подменяются они только контрактом `scripts/tests/install-idempotency-contract.sh`,
 # которому нужно прогнать установку дважды без root и не тронув рабочую машину.
 ROOT="${WETO_INSTALL_ROOT:-}"
 LAUNCHCTL="${WETO_LAUNCHCTL:-/bin/launchctl}"
+SUDO="${WETO_SUDO:-/usr/bin/sudo}"
 CHOWN="${WETO_CHOWN:-/usr/sbin/chown}"
+CODESIGN="${WETO_CODESIGN:-/usr/bin/codesign}"
+SECURITY="${WETO_SECURITY:-/usr/bin/security}"
 
 HELPER="$ROOT/Library/PrivilegedHelperTools/$HELPER_LABEL"
 HELPER_PLIST="$ROOT/Library/LaunchDaemons/$HELPER_LABEL.plist"
 APP="$ROOT/Applications/Weto.app"
 BIN="$APP/Contents/MacOS/WetoMenuBar"
 LEGACY_PLIST="$ROOT/Library/LaunchAgents/$LABEL.plist"
+
+# Закреплённый cdhash приложения: демон принимает XPC-соединение только от кода
+# с таким хэшем. Каталог и файл принадлежат root и закрыты от остальных.
+PIN_DIR="$ROOT/var/db/weto"
+PIN="$PIN_DIR/client-cdhash"
+
+# Демон не должен остаться выключенным, что бы ни упало ниже. preinstall его не
+# выгружает; здесь он перезапускается в самом конце, а если скрипт упал раньше,
+# `trap` поднимает его, если он не загружен: приложение без демона обновиться
+# не может, и без него остался бы только ручной путь.
+helper_up_after_failure() {
+    local status=$?
+    trap - EXIT
+    if [ "$status" -ne 0 ] && [ -f "$HELPER_PLIST" ]; then
+        if ! "$LAUNCHCTL" print "system/$HELPER_LABEL" >/dev/null 2>&1; then
+            "$LAUNCHCTL" bootstrap system "$HELPER_PLIST" 2>/dev/null || true
+        fi
+    fi
+    exit "$status"
+}
+trap helper_up_after_failure EXIT
 
 # Установщик мог «переехать» на другой бандл com.weto.app: тогда автозапуск указывал бы
 # в пустоту и охраны не было бы. Молча это пропускать нельзя — установка обязана упасть.
@@ -40,6 +65,15 @@ fi
 AGENTS_DIR="$HOME_DIR/Library/LaunchAgents"
 PLIST="$AGENTS_DIR/$LABEL.plist"
 
+# Всё, что пишется в домашний каталог, пишет процесс пользователя, а не root:
+# каталог принадлежит пользователю, и root, создающий там файлы или меняющий
+# владельца по путям, которые пользователь контролирует, отдаёт ему повышение
+# прав (подмена пути ссылкой). Поэтому `launchctl asuser <uid> sudo -u <пользователь>`,
+# временный файл в том же каталоге и `mv`; root только читает результат.
+as_user() {
+    "$LAUNCHCTL" asuser "$USER_UID" "$SUDO" -u "$CONSOLE_USER" "$@"
+}
+
 # Файл фонового элемента переписывается только тогда, когда его содержимое
 # действительно изменилось.
 #
@@ -60,8 +94,26 @@ write_if_changed() {
         return 1
     fi
 
-    printf '%s' "$content" > "$path"
+    write_user_file "$path" "$content"
     return 0
+}
+
+# Запись от имени пользователя: каталог (если его нет), временный файл рядом
+# и атомарная подмена. Временный файл убирается, что бы ни случилось.
+write_user_file() {
+    local path="$1"
+    local content="$2"
+
+    as_user /bin/bash -c '
+        set -e
+        dir="$1"; path="$2"; content="$3"
+        /bin/mkdir -p "$dir"
+        tmp="$(/usr/bin/mktemp "$dir/.weto-agent.XXXXXX")"
+        trap "/bin/rm -f \"$tmp\"" EXIT
+        printf "%s" "$content" > "$tmp"
+        /bin/chmod 644 "$tmp"
+        /bin/mv -f "$tmp" "$path"
+    ' _ "$(dirname "$path")" "$path" "$content"
 }
 
 read -r -d '' AGENT_CONTENT <<PLIST_EOF || true
@@ -84,11 +136,7 @@ PLIST_EOF
 # Агент живёт ровно там, где им управляют приложение и деинсталлятор:
 # в домашнем каталоге пользователя. Системный /Library/LaunchAgents прежних
 # версий приложение не видело — тумблер врал, а удаление было неполным.
-/bin/mkdir -p "$AGENTS_DIR"
 write_if_changed "$PLIST" "$AGENT_CONTENT" || true
-
-"$CHOWN" "$CONSOLE_USER" "$AGENTS_DIR" "$PLIST"
-/bin/chmod 644 "$PLIST"
 
 # Остаток прежней установки: системный агент поднимал бы вторую копию приложения.
 if [ -f "$LEGACY_PLIST" ]; then
@@ -113,6 +161,9 @@ if [ ! -x "$HELPER" ]; then
     exit 1
 fi
 
+# `AbandonProcessGroup`: обновление ставит сам демон — `installer` его потомок, —
+# а ниже демон перезапускается. Без этого ключа launchd убил бы вместе с демоном
+# всю группу процессов, и установка оборвалась бы на середине.
 read -r -d '' HELPER_CONTENT <<PLIST_EOF || true
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -131,6 +182,8 @@ read -r -d '' HELPER_CONTENT <<PLIST_EOF || true
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>AbandonProcessGroup</key>
+    <true/>
 </dict>
 </plist>
 PLIST_EOF
@@ -144,10 +197,44 @@ write_if_changed "$HELPER_PLIST" "$HELPER_CONTENT" || true
 /bin/chmod 755 "$HELPER"
 /bin/chmod 644 "$HELPER_PLIST"
 
-"$LAUNCHCTL" bootout "system/$HELPER_LABEL" 2>/dev/null || true
-if ! "$LAUNCHCTL" bootstrap system "$HELPER_PLIST"; then
-    echo "launchd отказался загрузить демон обновления из $HELPER_PLIST" >&2
+# Закрепление клиента XPC. cdhash берётся у приложения, которое установлено сейчас:
+# у каждой сборки он свой, поэтому пишется на каждой установке. Значение уходит
+# в требование подписи демона — формат проверяется, а не принимается на веру.
+CDHASH="$("$CODESIGN" -d --verbose=4 "$APP" 2>&1 | /usr/bin/awk -F= '/^CDHash=/ { print $2; exit }')"
+if ! [[ "$CDHASH" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "Не удалось получить cdhash установленного приложения $APP: «$CDHASH»" >&2
     exit 1
 fi
+
+/bin/mkdir -p "$PIN_DIR"
+/bin/chmod 700 "$PIN_DIR"
+"$CHOWN" root:wheel "$PIN_DIR"
+
+PIN_TMP="$(/usr/bin/mktemp "$PIN_DIR/.client-cdhash.XXXXXX")"
+printf '%s\n' "$CDHASH" > "$PIN_TMP"
+/bin/chmod 600 "$PIN_TMP"
+"$CHOWN" root:wheel "$PIN_TMP"
+/bin/mv -f "$PIN_TMP" "$PIN"
+
+# Право на удаление: правило «администратор». Пароль спрашивает клиент, а демон
+# проверяет право сам. Не вышло зарегистрировать — это не повод ронять установку,
+# система применяет к неизвестному праву правило по умолчанию, но сказать об этом нужно.
+if ! "$SECURITY" authorizationdb write "$UNINSTALL_RIGHT" authenticate-admin >/dev/null; then
+    echo "Не удалось зарегистрировать право $UNINSTALL_RIGHT — удаление использует правило по умолчанию" >&2
+fi
+
+# Демон перезапускается в самом конце: к этому моменту файлы на месте. Сразу после
+# bootout bootstrap изредка отвечает «Input/output error», пока задание догорает, —
+# поэтому несколько попыток.
+"$LAUNCHCTL" bootout "system/$HELPER_LABEL" 2>/dev/null || true
+attempt=1
+until "$LAUNCHCTL" bootstrap system "$HELPER_PLIST"; do
+    if [ "$attempt" -ge 3 ]; then
+        echo "launchd отказался загрузить демон обновления из $HELPER_PLIST" >&2
+        exit 1
+    fi
+    attempt=$((attempt + 1))
+    /bin/sleep 1
+done
 
 exit 0
