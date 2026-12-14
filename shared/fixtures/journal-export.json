@@ -1,5 +1,5 @@
 {
-  "version": 7,
+  "version": 8,
   "about": [
     "Контракт формата выгрузки журнала. Одну и ту же форму обязаны давать обе",
     "реализации: macOS/Tests/WetoSharedTests/JournalExportFixtureTests.swift и",
@@ -33,6 +33,8 @@
     "",
     "schemaVersion 5: settings.ipServices — [{name, url, jsonField, enabled, builtin,",
     "headers: [{name, value, secret}]}] и новый повод проверки addressChanged.",
+    "ipServiceKeys и ipServiceHeaderKeys — ключи элемента settings.ipServices и его заголовка;",
+    "сервис без поля JSON выгружается с \"jsonField\": null, а не без ключа.",
     "",
     "phases — длительности фаз запроса (DNS, соединение, TLS, первый байт), nil у фазы,",
     "которая не завершилась, 0 — у фазы, которой не было. Linux пока пишет null: ureq фаз не отдаёт.",
@@ -82,6 +84,19 @@
     "isEnabled",
     "targets",
     "vpnAppRule"
+  ],
+  "ipServiceKeys": [
+    "name",
+    "url",
+    "jsonField",
+    "enabled",
+    "builtin",
+    "headers"
+  ],
+  "ipServiceHeaderKeys": [
+    "name",
+    "value",
+    "secret"
   ],
   "eventKeys": [
     "confirmSource",

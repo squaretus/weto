@@ -513,6 +513,177 @@ fn the_snapshot_keeps_the_last_address_check_for_the_popup() {
     );
 }
 
+// --- журнал: что объясняет эпизод --------------------------------------------
+
+fn names(traces: &[weto_core::diagnostics::GeoServiceTrace]) -> Vec<&str> {
+    traces.iter().map(|trace| trace.service.as_str()).collect()
+}
+
+/// Эпизод `ipServicesDisagree` обязан нести ответы сервисов, которые его вызвали, а не
+/// только трассы давней пробы ipinfo; а адрес и время — те, что решила проверка адреса.
+#[test]
+fn a_disagreement_episode_carries_the_answers_that_caused_it() {
+    let h = harness();
+    // Установленное чтение — от пробы, у которой трасса ipinfo уже есть.
+    h.geo.reports_traces();
+    h.settings.edit_untracked(|s| {
+        s.add_ip_service(extra_service("myip")).unwrap();
+        s.add_ip_service(extra_service("ifconfig")).unwrap();
+    });
+    assert!(is_protected(&h.guarded()));
+
+    h.ip.service_names("ifconfig", "198.51.100.7");
+    h.probe_now();
+
+    let recorded = h.reporter.recorded();
+    let context = recorded.pause_contexts.last().expect("эпизод паузы");
+    let checked_at = h
+        .controller
+        .snapshot()
+        .address_check
+        .expect("проверка адреса")
+        .checked_at;
+    assert_eq!(
+        names(&context.diagnostics.services),
+        ["geojs", "myip", "ifconfig", "ipinfo"],
+        "ответы, вызвавшие расхождение, идут первыми, затем трассы установленного чтения"
+    );
+    assert_eq!(
+        context.diagnostics.verdict_origin.as_deref(),
+        Some("established"),
+        "решила проверка адреса, а не свежая проба"
+    );
+    assert_eq!(context.diagnostics.probed_at, Some(checked_at));
+}
+
+/// Завершение после полной пробы: сперва трассы проверки адреса, потом трассы пробы.
+#[test]
+fn a_termination_after_a_full_probe_lists_the_address_traces_before_the_probes() {
+    let h = guarded();
+    h.geo.reports_traces();
+
+    h.geo.now_reports("RU");
+    h.probe_now();
+
+    let recorded = h.reporter.recorded();
+    let context = recorded.kill_contexts.last().expect("завершение");
+    assert_eq!(names(&context.diagnostics.services), ["geojs", "ipinfo"]);
+    assert_eq!(
+        context.diagnostics.verdict_origin.as_deref(),
+        Some("current")
+    );
+}
+
+// --- журнал проверок: одна запись на попытку ---------------------------------
+
+/// Проверка адреса и следующая за ней полная проба — одна попытка, и запись одна:
+/// у пробы, с трассами проверки адреса впереди. Повод — смена адреса.
+#[test]
+fn an_address_check_followed_by_a_full_probe_is_one_record_with_both_traces() {
+    let h = guarded();
+    h.geo.reports_traces();
+    let before = h.checks.events().len();
+
+    h.geo.now_reports("KZ");
+    h.probe_now();
+
+    let events = h.checks.events();
+    assert_eq!(events.len(), before + 1, "{events:#?}");
+    let record = events.last().unwrap();
+    assert_eq!(record.trigger, CheckTrigger::AddressChanged);
+    assert_eq!(names(&record.services), ["geojs", "ipinfo"]);
+    assert_eq!(record.country.as_deref(), Some("KZ"));
+}
+
+/// Не из-за смены адреса — сохраняется исходный повод попытки.
+#[test]
+fn a_probe_that_follows_silent_services_keeps_the_original_trigger() {
+    let h = guarded();
+    h.geo.reports_traces();
+    let before = h.checks.events().len();
+
+    h.ip.service_is_silent("geojs");
+    h.probe_now();
+
+    let events = h.checks.events();
+    assert_eq!(events.len(), before + 1, "{events:#?}");
+    let record = events.last().unwrap();
+    assert_eq!(record.trigger, CheckTrigger::Manual);
+    assert_eq!(names(&record.services), ["geojs", "ipinfo"]);
+    assert_eq!(
+        record.detail.as_deref(),
+        Some("сервисы адреса не ответили"),
+        "единый текст «Помех» на обеих платформах"
+    );
+}
+
+/// Холодный старт: чтения нет, полная проба идёт всегда — и одна запись.
+#[test]
+fn a_cold_start_leaves_one_record_not_two() {
+    let h = harness();
+    h.geo.reports_traces();
+
+    h.tick();
+
+    let events = h.checks.events();
+    assert_eq!(events.len(), 1, "{events:#?}");
+    assert_eq!(names(&events[0].services), ["geojs", "ipinfo"]);
+}
+
+/// Проверка адреса без полной пробы пишет свою запись по прежним правилам.
+#[test]
+fn an_address_check_without_a_probe_keeps_its_own_record() {
+    let h = three_services();
+    h.ip.service_names("ifconfig", "198.51.100.7");
+    let before = h.checks.events().len();
+
+    h.probe_now();
+
+    assert_eq!(h.checks.events().len(), before + 1);
+}
+
+/// Ответ о недостатке: текст по каждому молчавшему в записи отброшенной проверки.
+#[test]
+fn a_discarded_insufficient_check_names_each_silent_service_and_its_refusal() {
+    let h = guarded();
+    h.ip.service_is_silent("geojs");
+
+    h.controller.probe_now();
+    h.settings
+        .edit(|s| s.blocked_countries.push("DE".to_string()));
+    h.settle();
+
+    let discarded = h
+        .checks
+        .events()
+        .into_iter()
+        .find(|c| c.outcome == CheckOutcome::DiscardedSettingsChanged)
+        .expect("ответ отброшен");
+    let detail = discarded.detail.unwrap_or_default();
+    assert!(detail.starts_with("geojs — Сервис не ответил:"), "{detail}");
+}
+
+// --- попап после потери вердикта ---------------------------------------------
+
+/// Потеря вердикта гасит и проверку адреса: адрес и «Проверено» прошлого пути
+/// выглядели бы как «я всё ещё там».
+#[test]
+fn losing_the_verdict_clears_the_address_check_on_the_screen() {
+    let h = guarded();
+    h.probe_now();
+    assert!(h.controller.snapshot().address_check.is_some());
+
+    h.network.tunnel_goes_down();
+    h.controller.tick();
+
+    let snapshot = h.controller.snapshot();
+    assert!(snapshot.report.is_none());
+    assert!(
+        snapshot.address_check.is_none(),
+        "адрес прошлого пути на экране"
+    );
+}
+
 // --- устаревший ответ --------------------------------------------------------
 
 /// Ответ проверки адреса, начатой при прежних настройках, не применяется.

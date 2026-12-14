@@ -29,14 +29,14 @@ impl HeaderSecretStore {
         self.load().values_of(service_id)
     }
 
-    /// Записывающие операции читают запись с ошибкой наружу: нечитаемую запись
-    /// нельзя молча принять за пустую и затереть секреты соседних сервисов.
+    /// Записывающие операции читают запись с ошибкой наружу: нечитаемую или
+    /// испорченную запись нельзя молча принять за пустую и затереть секреты
+    /// соседних сервисов.
     fn read(&self) -> Result<HeaderSecrets, SecretError> {
-        Ok(self
-            .store
-            .load()?
-            .map(|text| HeaderSecrets::decode(&text))
-            .unwrap_or_default())
+        match self.store.load()? {
+            Some(text) => HeaderSecrets::try_decode(&text).map_err(SecretError::Read),
+            None => Ok(HeaderSecrets::default()),
+        }
     }
 
     /// Значения сервиса заменяются целиком; пустой набор запись сервиса убирает.

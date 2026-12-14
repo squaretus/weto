@@ -20,7 +20,7 @@ use weto_core::ip_service::{
 };
 use weto_core::network::{tunnel_status, VpnAppStatus, VpnTunnelStatus};
 use weto_core::pause_ceiling::{duration_text, PauseCeiling};
-use weto_core::policy::{decide, GuardDecision, GuardSignals};
+use weto_core::policy::{decide, decide_local, GuardDecision, GuardSignals, UnprovenReason};
 use weto_core::presentation::target_description;
 use weto_core::process::pids;
 use weto_guard::rules::RuleCache;
@@ -1065,16 +1065,36 @@ fn check_once(ctx: &Context, io: &mut Io) -> i32 {
             }
         };
     let tunnel = tunnel_status(settings.vpn_tunnel.as_deref(), &network);
-    let token = secrets(ctx).load().ok().flatten();
-    let report = ctx.geo.probe(token.as_deref());
-    let outcome = report.outcome();
-    let decision = decide(&GuardSignals {
-        is_enabled: settings.is_enabled,
-        vpn,
-        tunnel: tunnel.clone(),
-        geo: outcome.clone(),
-        config: settings.guard_config(),
-    });
+
+    // Как у охраны: сперва сервисы адреса. Запомненного чтения тут нет, поэтому
+    // страну спрашивает ipinfo, если сервисы согласились или их ответов мало;
+    // при расхождении страны спрашивать нечего — какой адрес наш, неизвестно.
+    let address = ctx.ip.check(&settings.active_ip_services());
+    let config = settings.guard_config();
+    let (report, outcome, decision) = match address.outcome() {
+        AddressOutcome::Disagreed(groups) => {
+            // Локальные улики идут впереди: закрытый VPN-клиент или упавший туннель —
+            // доказательство, что бы ни назвали сервисы. Подменять решение можно,
+            // только если политика сама дала бы «не доказано».
+            let decision = decide_local(settings.is_enabled, vpn, &tunnel, &config).unwrap_or(
+                GuardDecision::Unproven(UnprovenReason::IpServicesDisagree { groups }),
+            );
+            (None, None, decision)
+        }
+        AddressOutcome::Agreed(_) | AddressOutcome::Insufficient => {
+            let token = secrets(ctx).load().ok().flatten();
+            let report = ctx.geo.probe(token.as_deref());
+            let outcome = report.outcome();
+            let decision = decide(&GuardSignals {
+                is_enabled: settings.is_enabled,
+                vpn,
+                tunnel: tunnel.clone(),
+                geo: outcome.clone(),
+                config,
+            });
+            (Some(report), Some(outcome), decision)
+        }
+    };
 
     say!(io.out, "{}", status::NOT_RUNNING_TEXT);
     say!(io.out, "Проверка в этом процессе — цели не трогаются:");
@@ -1096,7 +1116,7 @@ fn check_once(ctx: &Context, io: &mut Io) -> i32 {
         version: status::VERSION,
         pid: 0,
         updated_at: ctx.clock.now(),
-        last_probe_at: Some(report.checked_at),
+        last_probe_at: Some(report.as_ref().map_or(address.checked_at, |r| r.checked_at)),
         phase: status::PhaseStatus {
             kind: String::new(),
             title: String::new(),
@@ -1105,18 +1125,21 @@ fn check_once(ctx: &Context, io: &mut Io) -> i32 {
         },
         pause_deadline: None,
         reading: match &outcome {
-            GeoOutcome::Resolved(reading) => Some(status::ReadingStatus {
+            Some(GeoOutcome::Resolved(reading)) => Some(status::ReadingStatus {
                 ip: reading.ip.clone(),
                 country: Some(reading.primary_country.clone()),
                 confirmed_country: reading.confirmed_country.clone(),
                 confirm_source: reading.confirm_source.map(|s| s.name().to_string()),
             }),
-            _ => report.ip.clone().map(|ip| status::ReadingStatus {
-                ip,
-                country: None,
-                confirmed_country: None,
-                confirm_source: None,
-            }),
+            _ => report
+                .as_ref()
+                .and_then(|r| r.ip.clone())
+                .map(|ip| status::ReadingStatus {
+                    ip,
+                    country: None,
+                    confirmed_country: None,
+                    confirm_source: None,
+                }),
         },
         outgoing: network.outgoing.clone(),
         vpn: status::vpn_for(&settings, Some(vpn), Some(tunnel)),
@@ -1124,10 +1147,13 @@ fn check_once(ctx: &Context, io: &mut Io) -> i32 {
         pause_ceiling_seconds: settings.pause_ceiling().seconds(),
         update_available: None,
         ip_services: status::active_service_names(&settings),
-        address_check: None,
+        address_check: Some(status::AddressCheckStatus::of(&address)),
     };
     say!(io.out, "{}", status_line("Вердикт", &verdict));
     let _ = write!(io.out, "{}", status::render_readout(&preview));
+    if let Some(check) = &preview.address_check {
+        say!(io.out, "{}", status_line("Адрес", &check.text()));
+    }
     NOT_RUNNING
 }
 

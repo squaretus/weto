@@ -55,7 +55,10 @@ impl HttpIpChecker {
     }
 
     fn request(&self, service: &IpService, secrets: &BTreeMap<String, String>) -> ServiceReply {
-        let mut request = ureq::get(&service.url).timeout(self.timeout);
+        // Перенаправлениям не следуем: секретные заголовки не должны уходить на
+        // чужой хост. Ответ 3xx — отказ с кодом, как любая HTTP-ошибка.
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        let mut request = agent.get(&service.url).timeout(self.timeout);
         for header in &service.headers {
             let value = if header.secret {
                 secrets.get(&header.name).map(String::as_str)
@@ -74,6 +77,16 @@ impl HttpIpChecker {
         let milliseconds = started.elapsed().as_millis() as u64;
 
         match outcome {
+            // При `redirects(0)` ureq отдаёт 3xx как `Ok`: за отказ его принимаем сами.
+            Ok(response) if (300..400).contains(&response.status()) => {
+                let code = response.status();
+                ServiceReply {
+                    status: Some(code),
+                    milliseconds,
+                    body: response.into_string().ok(),
+                    failure: Some(GeoFailure::from_http_status(code).display_text()),
+                }
+            }
             Ok(response) => {
                 let status = response.status();
                 match response.into_string() {

@@ -117,6 +117,92 @@ fn a_blank_name_and_a_non_http_url_are_refused() {
     );
 }
 
+/// Решение владельца: только https. Ключ доступа в секретном заголовке не должен
+/// уходить открытым текстом.
+#[test]
+fn only_https_is_accepted_and_the_refusal_names_it() {
+    let mut settings = Settings::default();
+    for url in [
+        "http://api.example.com/ip",
+        "ftp://api.example.com/ip",
+        "api.example.com/ip",
+        "https://",
+        "https:///ip",
+        "https://:8080/ip",
+        "https://api.example.com/a b",
+    ] {
+        assert_eq!(
+            settings.add_ip_service(service("myip", url)),
+            Err(IpServiceError::InvalidUrl),
+            "{url}"
+        );
+    }
+    assert_eq!(
+        IpServiceError::InvalidUrl.to_string(),
+        "Адрес сервиса должен начинаться с https://"
+    );
+
+    for url in [
+        "HTTPS://api.example.com/ip",
+        "https://user@api.example.com:8443/ip?key=public",
+        "https://[2001:db8::1]/ip",
+    ] {
+        let name = format!("svc{}", settings.ip_services.len());
+        settings.add_ip_service(service(&name, url)).unwrap();
+    }
+}
+
+fn load_text(text: &str) -> Settings {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.toml");
+    std::fs::write(&path, text).unwrap();
+    Settings::load(&path).unwrap()
+}
+
+/// Пустой список в файле даёт встроенный geojs на месте, а не пустую карточку.
+#[test]
+fn an_empty_stored_list_loads_as_the_builtin_service() {
+    let settings = load_text("ip_services = []\n");
+    assert_eq!(settings.ip_services, vec![IpService::builtin()]);
+}
+
+#[test]
+fn a_stored_list_without_the_builtin_gets_it_back_in_front() {
+    let settings = load_text(
+        "[[ip_services]]\nid = \"abc\"\nname = \"myip\"\nurl = \"https://api.example.com/ip\"\n",
+    );
+    assert_eq!(settings.ip_services.len(), 2);
+    assert_eq!(settings.ip_services[0], IpService::builtin());
+    assert_eq!(settings.ip_services[1].name, "myip");
+}
+
+#[test]
+fn a_stored_list_with_nothing_active_switches_the_builtin_on() {
+    let settings = load_text(
+        "[[ip_services]]\nid = \"geojs\"\nname = \"geojs\"\nurl = \"https://get.geojs.io/v1/ip.json\"\n\
+         json_field = \"ip\"\nenabled = false\nbuiltin = true\n\n\
+         [[ip_services]]\nid = \"abc\"\nname = \"myip\"\nurl = \"https://api.example.com/ip\"\nenabled = false\n",
+    );
+    assert!(settings.ip_services[0].enabled);
+    assert!(!settings.ip_services[1].enabled);
+    assert_eq!(settings.active_ip_services().len(), 1);
+}
+
+/// Признак встроенного держится за идентификатором `geojs`, как на macOS: чужая
+/// запись с `builtin = true` встроенной не становится, а потерянный признак у
+/// самого geojs возвращается.
+#[test]
+fn the_builtin_flag_follows_the_geojs_id_and_nameless_entries_are_dropped() {
+    let settings = load_text(
+        "[[ip_services]]\nid = \"geojs\"\nname = \"geojs\"\nurl = \"https://get.geojs.io/v1/ip.json\"\n\n\
+         [[ip_services]]\nid = \"abc\"\nname = \"myip\"\nurl = \"https://api.example.com/ip\"\nbuiltin = true\n\n\
+         [[ip_services]]\nid = \"def\"\nname = \"\"\nurl = \"https://api.example.com/other\"\n",
+    );
+    assert_eq!(settings.ip_services.len(), 2);
+    assert!(settings.ip_services[0].builtin);
+    assert!(!settings.ip_services[1].builtin);
+}
+
 #[test]
 fn the_last_active_service_cannot_be_switched_off() {
     let mut settings = Settings::default();

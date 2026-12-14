@@ -164,12 +164,15 @@ pub struct FakeGeo {
     held: Arc<(Mutex<bool>, Condvar)>,
     /// Запрос дошёл до сервисов: тест дожидается этого, а не спит на случай.
     asked: Arc<(Mutex<bool>, Condvar)>,
+    /// Отчёт несёт трассу ipinfo: тесты журнала отличают её от трасс сервисов адреса.
+    traced: Arc<Mutex<bool>>,
 }
 
 impl FakeGeo {
     pub fn over(exit: Exit) -> FakeGeo {
         FakeGeo {
             exit,
+            traced: Arc::new(Mutex::new(false)),
             calls: Arc::new(AtomicUsize::new(0)),
             silent_confirmation: Arc::new(Mutex::new(false)),
             silent_ipinfo: Arc::new(Mutex::new(None)),
@@ -181,6 +184,11 @@ impl FakeGeo {
 
     pub fn safe() -> FakeGeo {
         FakeGeo::over(Exit::new())
+    }
+
+    /// Отчёты пробы отныне несут трассу ipinfo.
+    pub fn reports_traces(&self) {
+        *self.traced.lock().unwrap() = true;
     }
 
     /// Подтверждающие сервисы молчат — ipinfo ответил, а подтверждения нет.
@@ -257,6 +265,26 @@ impl FakeGeo {
 
 impl GeoProbing for FakeGeo {
     fn probe(&self, _token: Option<&str>) -> GeoProbeReport {
+        let mut report = self.answer();
+        if *self.traced.lock().unwrap() {
+            report.traces = vec![weto_core::diagnostics::GeoServiceTrace {
+                service: "ipinfo".to_string(),
+                url: "https://v4.api.ipinfo.io/lite/me".to_string(),
+                http_status: Some(200),
+                duration_milliseconds: Some(11),
+                body: report.ip.clone(),
+                failure: None,
+                phases: None,
+                from_cache: false,
+                cache_age_seconds: None,
+            }];
+        }
+        report
+    }
+}
+
+impl FakeGeo {
+    fn answer(&self) -> GeoProbeReport {
         self.calls.fetch_add(1, Ordering::SeqCst);
 
         // Запрос ушёл и висит: ровно то состояние, в котором проверяется, что

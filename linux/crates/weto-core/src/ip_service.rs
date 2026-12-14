@@ -89,6 +89,54 @@ pub fn default_ip_services() -> Vec<IpService> {
     vec![IpService::builtin()]
 }
 
+/// Приводит читаемый из настроек список к инвариантам — как `IPServiceList(stored:)`
+/// на macOS: записи без имени отбрасываются; встроенный (по идентификатору) на месте
+/// и помечен, а у остальных признак снят; пропавший возвращается в начало; активных
+/// нет — включается встроенный. Пустой список даёт один встроенный.
+pub fn normalize_ip_services(stored: Vec<IpService>) -> Vec<IpService> {
+    let mut list: Vec<IpService> = stored
+        .into_iter()
+        .filter(|service| !service.name.is_empty())
+        .collect();
+    if list.iter().all(|service| service.id != BUILTIN_ID) {
+        list.insert(0, IpService::builtin());
+    }
+    for service in &mut list {
+        service.builtin = service.id == BUILTIN_ID;
+    }
+    if !list.iter().any(|service| service.enabled) {
+        if let Some(builtin) = list.iter_mut().find(|service| service.builtin) {
+            builtin.enabled = true;
+        }
+    }
+    list
+}
+
+/// Адрес годен для запроса к сервису адреса: схема `https` (без учёта регистра),
+/// хост обязателен, пробелов нет. Только https — решение владельца: ключ доступа
+/// лежит в заголовке и не должен уходить открытым текстом.
+pub fn is_valid_url(text: &str) -> bool {
+    let text = text.trim();
+    if text.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(prefix) = text.get(..8) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case("https://") {
+        return false;
+    }
+    let rest = &text[8..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_and_port = authority.rsplit('@').next().unwrap_or_default();
+    let host = if let Some(bracketed) = host_and_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or_default()
+    } else {
+        host_and_port.split(':').next().unwrap_or_default()
+    };
+    !host.is_empty()
+}
+
 /// Идентификатор нового сервиса: UUID версии 4 в нижнем регистре. Случайность
 /// берётся у `RandomState` — std засевает его у ОС, а отдельная зависимость ради
 /// одного идентификатора ядру не положена.
@@ -131,8 +179,15 @@ pub struct HeaderSecrets(pub BTreeMap<String, BTreeMap<String, String>>);
 impl HeaderSecrets {
     /// Испорченная запись читается как пустая: охрана продолжает работать,
     /// а секретный заголовок просто не уйдёт и сервис ответит отказом.
+    /// Только для чтения под запрос — пишущие пути берут `try_decode`.
     pub fn decode(text: &str) -> HeaderSecrets {
-        serde_json::from_str(text).unwrap_or_default()
+        HeaderSecrets::try_decode(text).unwrap_or_default()
+    }
+
+    /// Разбор с ошибкой наружу: запись, которую не разобрать, нельзя молча
+    /// перезаписывать — в ней могут лежать секреты соседних сервисов.
+    pub fn try_decode(text: &str) -> Result<HeaderSecrets, String> {
+        serde_json::from_str(text).map_err(|error| error.to_string())
     }
 
     pub fn encode(&self) -> String {
@@ -378,21 +433,35 @@ impl AddressCheck {
     }
 
     /// Чем проверка кончилась — одной строкой для журнала проверок и статуса.
+    /// «Недостаточно» — по каждому молчавшему `<имя> — <текст отказа>` через `; `:
+    /// текст един на обеих платформах.
     pub fn summary(&self) -> String {
         match self.outcome() {
             AddressOutcome::Agreed(address) => format!("сервисы адреса назвали {address}"),
             AddressOutcome::Disagreed(groups) => disagreement_text(&groups),
             AddressOutcome::Insufficient => {
-                let silent = self.silent();
-                if silent.is_empty() {
+                let refusals: Vec<String> =
+                    self.answers
+                        .iter()
+                        .filter_map(|answer| {
+                            answer.result.as_ref().err().map(|failure| {
+                                format!("{} — {}", answer.name, failure.display_text())
+                            })
+                        })
+                        .collect();
+                if refusals.is_empty() {
                     "сервисы адреса не дали согласия".to_string()
                 } else {
-                    format!("{} {}", silent.join(", "), not_answered(silent.len()))
+                    refusals.join("; ")
                 }
             }
         }
     }
 }
+
+/// Detail «Помех» в журнале проверок: ipinfo назвал прежний адрес, а сервисы адреса
+/// согласия не дали. Единый текст обеих платформ.
+pub const SERVICES_SILENT_TEXT: &str = "сервисы адреса не ответили";
 
 /// «не ответил» / «не ответили».
 pub fn not_answered(count: usize) -> &'static str {
@@ -464,7 +533,7 @@ pub const BUILTIN_REMOVAL_TEXT: &str =
     "Встроенный сервис geojs удалить нельзя — его можно выключить, когда активен другой сервис";
 pub const DUPLICATE_NAME_TEXT: &str = "Сервис с таким именем уже есть";
 pub const EMPTY_NAME_TEXT: &str = "Введите название сервиса";
-pub const INVALID_URL_TEXT: &str = "Адрес сервиса должен начинаться с http:// или https://";
+pub const INVALID_URL_TEXT: &str = "Адрес сервиса должен начинаться с https://";
 
 pub const CONSENT_HINT: &str = "Сколько сервисов адреса должны назвать один и тот же адрес. \
                                 Если хотя бы один назвал другой адрес — цели встают на паузу \
@@ -715,6 +784,44 @@ mod tests {
         ]);
         let order: Vec<&str> = groups.iter().map(|g| g.address.as_str()).collect();
         assert_eq!(order, vec![A, B, "192.0.2.1"]);
+    }
+
+    fn check_of(answers: Vec<ServiceAnswer>) -> AddressCheck {
+        AddressCheck {
+            answers,
+            traces: Vec::new(),
+            checked_at: SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    /// Единый текст журнала на обеих платформах: «имя — текст отказа» по каждому
+    /// молчавшему, через `; `.
+    #[test]
+    fn the_summary_of_an_insufficient_check_names_every_silent_service_with_its_refusal() {
+        let insufficient = check_of(vec![
+            ServiceAnswer {
+                name: "myip".to_string(),
+                result: Err(AddressFailure::Http(401)),
+            },
+            silent("ifconfig"),
+            said("geojs", A),
+        ]);
+        assert_eq!(insufficient.outcome(), AddressOutcome::Insufficient);
+        assert_eq!(
+            insufficient.summary(),
+            "myip — Сервис отказал: 401; ifconfig — Сервис не ответил: таймаут запроса"
+        );
+    }
+
+    #[test]
+    fn the_summary_of_a_disagreement_and_of_an_agreement() {
+        let disagreed = check_of(vec![said("geojs", A), said("myip", B)]);
+        assert_eq!(
+            disagreed.summary(),
+            "Сервисы адреса разошлись: geojs — 203.0.113.28; myip — 198.51.100.7"
+        );
+        let agreed = check_of(vec![said("geojs", A)]);
+        assert_eq!(agreed.summary(), "сервисы адреса назвали 203.0.113.28");
     }
 
     #[test]

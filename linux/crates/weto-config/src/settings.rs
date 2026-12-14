@@ -5,8 +5,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use weto_core::ip::IpRange;
 use weto_core::ip_service::{
-    default_ip_services, new_service_id, IpService, BUILTIN_REMOVAL_TEXT, DUPLICATE_NAME_TEXT,
-    EMPTY_NAME_TEXT, INVALID_URL_TEXT, LAST_ACTIVE_TEXT,
+    default_ip_services, is_valid_url, new_service_id, normalize_ip_services, IpService,
+    BUILTIN_REMOVAL_TEXT, DUPLICATE_NAME_TEXT, EMPTY_NAME_TEXT, INVALID_URL_TEXT, LAST_ACTIVE_TEXT,
 };
 use weto_core::pause_ceiling::PauseCeiling;
 use weto_core::policy::GuardConfig;
@@ -194,7 +194,14 @@ impl Settings {
     /// Отсутствие файла — не ошибка: свежая установка начинает с умолчаний.
     pub fn load(path: &Path) -> Result<Settings, SettingsError> {
         match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|e| SettingsError::Parse(e.to_string())),
+            Ok(text) => {
+                let mut settings: Settings =
+                    toml::from_str(&text).map_err(|e| SettingsError::Parse(e.to_string()))?;
+                // Список сервисов адреса приводится к инвариантам при чтении: файл
+                // могли править руками, а пустая карточка — не состояние.
+                settings.ip_services = normalize_ip_services(settings.ip_services);
+                Ok(settings)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
             Err(error) => Err(SettingsError::Read(error.to_string())),
         }
@@ -335,7 +342,7 @@ impl Settings {
         if service.name.is_empty() {
             return Err(IpServiceError::EmptyName);
         }
-        if !(service.url.starts_with("http://") || service.url.starts_with("https://")) {
+        if !is_valid_url(&service.url) {
             return Err(IpServiceError::InvalidUrl);
         }
         let lowered = service.name.to_lowercase();

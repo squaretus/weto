@@ -20,6 +20,7 @@ struct Canned {
     status: u16,
     body: String,
     delay: Duration,
+    location: Option<String>,
 }
 
 /// Одно принятое обращение: путь вместе с параметрами и заголовки.
@@ -60,6 +61,20 @@ impl Server {
                 status,
                 body: body.to_string(),
                 delay: Duration::ZERO,
+                location: None,
+            },
+        );
+        self
+    }
+
+    fn redirects(self, path: &str, status: u16, location: &str) -> Server {
+        self.routes.lock().unwrap().insert(
+            path.to_string(),
+            Canned {
+                status,
+                body: String::new(),
+                delay: Duration::ZERO,
+                location: Some(location.to_string()),
             },
         );
         self
@@ -72,6 +87,7 @@ impl Server {
                 status: 200,
                 body: body.to_string(),
                 delay,
+                location: None,
             },
         );
         self
@@ -120,8 +136,12 @@ fn serve(
     let response = match canned {
         Some(canned) => {
             std::thread::sleep(canned.delay);
+            let location = canned
+                .location
+                .map(|target| format!("Location: {target}\r\n"))
+                .unwrap_or_default();
             format!(
-                "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                "HTTP/1.1 {} X\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
                 canned.status,
                 canned.body.len(),
                 canned.body
@@ -280,6 +300,42 @@ fn http_errors_and_bad_bodies_are_failures_of_their_own_kind() {
     // Тело отказа остаётся в трассе: оно и объясняет отказ.
     assert_eq!(check.traces[0].body.as_deref(), Some("no key"));
     assert_eq!(check.traces[0].http_status, Some(401));
+}
+
+/// Перенаправление — отказ с кодом, а не переход: иначе секретные заголовки ушли бы
+/// на чужой хост. Второй сервер запроса не получает.
+#[test]
+fn a_redirect_is_a_refusal_and_is_never_followed() {
+    let elsewhere = Server::start().answers("/ip", 200, "203.0.113.28");
+    let origin = Server::start().redirects("/ip", 301, &elsewhere.url("/ip"));
+    let mut secret = service("myip", origin.url("/ip"), None);
+    secret.headers = vec![IpServiceHeader {
+        name: "X-Key".to_string(),
+        value: None,
+        secret: true,
+    }];
+    let memory = MemorySecret::default();
+    HeaderSecretStore::new(Box::new(memory.clone()))
+        .put(
+            &secret.id,
+            BTreeMap::from([("X-Key".to_string(), "k-1".to_string())]),
+        )
+        .unwrap();
+
+    let check = checker(&memory).check(&[secret]);
+
+    assert_eq!(check.answers[0].result, Err(AddressFailure::Http(301)));
+    assert_eq!(
+        check.answers[0].result.clone().unwrap_err().display_text(),
+        "Сервис отказал: 301"
+    );
+    assert_eq!(check.traces[0].http_status, Some(301));
+    assert!(check.traces[0].failure.is_some());
+    assert_eq!(origin.requests().len(), 1);
+    assert!(
+        elsewhere.requests().is_empty(),
+        "на второй сервер запрос уйти не должен"
+    );
 }
 
 #[test]
@@ -456,4 +512,22 @@ fn a_broken_record_reads_as_no_secrets() {
     memory.save("{ это не json").unwrap();
     let store = HeaderSecretStore::new(Box::new(memory));
     assert_eq!(store.load(), HeaderSecrets::default());
+}
+
+/// Для запроса испорченная запись — пустая, а пишущие пути не имеют права принять её
+/// за пустую: `put` перезаписал бы чужие секреты, которые ещё можно починить руками.
+#[test]
+fn writes_refuse_a_broken_record_and_leave_it_untouched() {
+    let memory = MemorySecret::default();
+    memory.save("{ это не json").unwrap();
+    let store = HeaderSecretStore::new(Box::new(memory.clone()));
+
+    let put = store.put(
+        "a",
+        BTreeMap::from([("X-Key".to_string(), "1".to_string())]),
+    );
+    assert!(matches!(put, Err(SecretError::Read(_))), "{put:?}");
+    assert!(matches!(store.forget("a"), Err(SecretError::Read(_))));
+
+    assert_eq!(memory.load().unwrap().as_deref(), Some("{ это не json"));
 }

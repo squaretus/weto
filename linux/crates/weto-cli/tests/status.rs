@@ -500,6 +500,93 @@ fn check_without_a_guard_names_the_local_evidence() {
     );
 }
 
+/// Вторым сервисом с адресом, отличным от адреса geojs: два активных, ответившие
+/// разно, — расхождение.
+fn two_services_that_disagree(bench: &Bench, settings: &mut Settings) {
+    settings
+        .add_ip_service(weto_core::ip_service::IpService {
+            id: String::new(),
+            name: "myip".to_string(),
+            url: "https://myip.example.com/ip".to_string(),
+            json_field: None,
+            headers: Vec::new(),
+            enabled: true,
+            builtin: false,
+        })
+        .unwrap();
+    bench
+        .ip
+        .answers("https://myip.example.com/ip", "198.51.100.7");
+}
+
+/// Как и охрана, `check` без охраны сперва спрашивает сервисы адреса и называет
+/// их ответ; страну после согласия добирает ipinfo.
+#[test]
+fn check_without_a_guard_asks_the_address_services_first_and_names_their_answer() {
+    let bench = Bench::new();
+    tunnel_settings()
+        .save(&bench.ctx.paths.settings_file())
+        .unwrap();
+    *bench.network.0.lock().unwrap() = support::FakeNetwork::tunnel().0.lock().unwrap().clone();
+
+    let output = bench.run(&["check"]);
+
+    assert_eq!(output.code, 3);
+    let asked: Vec<String> = bench.ip.fetched().into_iter().map(|(url, _)| url).collect();
+    assert_eq!(asked, ["https://get.geojs.io/v1/ip.json"]);
+    assert_eq!(bench.geo.calls(), 1, "согласие — страну спрашивает ipinfo");
+    assert!(
+        output.out.contains("Адрес:    geojs — 203.0.113.28\n"),
+        "{}",
+        output.out
+    );
+}
+
+/// Сервисы разошлись, локальных улик нет — вердикт «не доказано», ipinfo не зовётся.
+#[test]
+fn check_without_a_guard_reports_a_disagreement_without_asking_ipinfo() {
+    let bench = Bench::new();
+    let mut settings = tunnel_settings();
+    two_services_that_disagree(&bench, &mut settings);
+    settings.save(&bench.ctx.paths.settings_file()).unwrap();
+    *bench.network.0.lock().unwrap() = support::FakeNetwork::tunnel().0.lock().unwrap().clone();
+
+    let output = bench.run(&["check"]);
+
+    assert_eq!(output.code, 3);
+    assert_eq!(bench.geo.calls(), 0, "при расхождении страны не спрашивают");
+    assert!(
+        output.out.contains(
+            "Сервисы адреса разошлись: geojs — 203.0.113.28; myip — 198.51.100.7 — \
+             работающая охрана поставила бы цели на паузу"
+        ),
+        "{}",
+        output.out
+    );
+}
+
+/// Локальная улика идёт впереди: туннель не поднят — доказательство, а не «не доказано»,
+/// что бы ни сказали сервисы адреса.
+#[test]
+fn check_without_a_guard_lets_local_evidence_outrank_a_disagreement() {
+    let bench = Bench::new();
+    let mut settings = tunnel_settings();
+    two_services_that_disagree(&bench, &mut settings);
+    settings.save(&bench.ctx.paths.settings_file()).unwrap();
+
+    let output = bench.run(&["check"]);
+
+    assert_eq!(output.code, 3);
+    assert!(
+        output
+            .out
+            .contains("VPN-туннель wg0 не поднят — работающая охрана завершила бы цели"),
+        "{}",
+        output.out
+    );
+    assert!(!output.out.contains("разошлись — "), "{}", output.out);
+}
+
 // --- journal --------------------------------------------------------------------
 
 fn event(pid: i32, seconds: u64) -> KillEvent {

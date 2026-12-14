@@ -28,6 +28,8 @@ struct Contract {
     envelope_keys: Vec<String>,
     app_keys: Vec<String>,
     settings_keys: Vec<String>,
+    ip_service_keys: Vec<String>,
+    ip_service_header_keys: Vec<String>,
     event_keys: Vec<String>,
     diagnostics_keys: Vec<String>,
     staleness_keys: Vec<String>,
@@ -202,6 +204,62 @@ fn envelope_matches_the_shared_contract() {
         expected(&contract.settings_keys),
         "settings"
     );
+}
+
+/// Сервис адреса и его заголовок — тоже часть формата: macOS читает те же имена.
+/// Сервис без поля выгружается с `"jsonField": null`, а не без ключа.
+#[test]
+fn ip_services_match_the_shared_contract() {
+    use weto_core::ip_service::{IpService, IpServiceHeader};
+
+    let contract = contract();
+    let mut settings = Settings::default();
+    settings
+        .add_ip_service(IpService {
+            id: String::new(),
+            name: "plain".to_string(),
+            url: "https://api.example.com/ip".to_string(),
+            json_field: None,
+            headers: vec![
+                IpServiceHeader {
+                    name: "Accept".to_string(),
+                    value: Some("text/plain".to_string()),
+                    secret: false,
+                },
+                IpServiceHeader {
+                    name: "X-Key".to_string(),
+                    value: None,
+                    secret: true,
+                },
+            ],
+            enabled: true,
+            builtin: false,
+        })
+        .unwrap();
+    let text = JournalExport::build(
+        &settings,
+        Vec::new(),
+        Vec::new(),
+        false,
+        UNIX_EPOCH,
+        "Linux".to_string(),
+    )
+    .encoded()
+    .unwrap();
+    let object: Value = serde_json::from_str(&text).unwrap();
+    let services = &object["settings"]["ipServices"];
+
+    for service in services.as_array().unwrap() {
+        assert_eq!(keys(service), expected(&contract.ip_service_keys), "сервис");
+    }
+    assert_eq!(services[1]["jsonField"], Value::Null);
+    for header in services[1]["headers"].as_array().unwrap() {
+        assert_eq!(
+            keys(header),
+            expected(&contract.ip_service_header_keys),
+            "заголовок сервиса"
+        );
+    }
 }
 
 #[test]

@@ -168,7 +168,8 @@ pub struct ServiceTest {
     pub address: Option<String>,
     pub text: String,
     pub saveable: bool,
-    /// Зелёный — годно, янтарный — IPv6, красный — прочее.
+    /// Зелёный — адрес совпал с выходом; янтарный — IPv6 и «сравнить не с чем»;
+    /// красный — прочее.
     pub tone: Tone,
 }
 
@@ -193,9 +194,12 @@ pub fn test_service(
     let reply = checker.fetch(&service, Some(&secrets));
     let answer = answer_from_reply(service.field(), &reply);
     let verdict = test_verdict(&answer, reference);
-    let tone = match (&answer, verdict.saveable) {
-        (_, true) => Tone::Guarded,
-        (Err(AddressFailure::Ipv6), _) => Tone::Pending,
+    // Таблица тонов общая с окном GTK: совпал с выходом — зелёный; «сравнить не с чем»
+    // и IPv6 — янтарный; остальное — красный.
+    let tone = match (&answer, verdict.saveable, reference) {
+        (Ok(_), true, Some(_)) => Tone::Guarded,
+        (Ok(_), true, None) => Tone::Pending,
+        (Err(AddressFailure::Ipv6), _, _) => Tone::Pending,
         _ => Tone::Killed,
     };
     Ok(ServiceTest {
@@ -662,7 +666,11 @@ mod tests {
         let test = run_test(&checker, &[], None).unwrap();
 
         assert!(test.saveable);
-        assert_eq!(test.tone, Tone::Guarded);
+        assert_eq!(
+            test.tone,
+            Tone::Pending,
+            "«сравнить не с чем» — янтарный, как в окне GTK: зелёный бывает только у совпавшего адреса"
+        );
         assert!(test.text.contains("Сравнить не с чем"));
     }
 
