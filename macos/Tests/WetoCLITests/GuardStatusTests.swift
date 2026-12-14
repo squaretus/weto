@@ -47,7 +47,10 @@ final class GuardStatusTests: XCTestCase {
         XCTAssertEqual(Set(object.keys), [
             "version", "pid", "updatedAt", "lastProbeAt", "phase", "pauseDeadline", "reading",
             "outgoing", "vpn", "targets", "pauseCeilingSeconds", "updateAvailable",
+            "ipServices", "addressCheck",
         ])
+        XCTAssertTrue(object["addressCheck"] is NSNull, "проверки адреса не было — null, а не пропуск")
+        XCTAssertEqual(object["ipServices"] as? [String], [])
         XCTAssertTrue(object["updateAvailable"] is NSNull, "обновления нет — null, а не пропуск")
         XCTAssertEqual(object["version"] as? Int, 1)
         XCTAssertEqual(object["updatedAt"] as? String, "2026-10-26T10:00:00Z")
@@ -104,6 +107,52 @@ final class GuardStatusTests: XCTestCase {
         object.removeValue(forKey: "updateAvailable")
         let decoded = try GuardStatus.decode(JSONSerialization.data(withJSONObject: object))
         XCTAssertNil(decoded.updateAvailable)
+    }
+
+    /// Файл охраны прошлой версии без сервисов адреса читается как «список неизвестен».
+    func test_a_file_without_address_services_reads_as_unknown() throws {
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: GuardStatus(inputs(phase: .protected(reading))).encoded()
+        ) as? [String: Any])
+        object.removeValue(forKey: "ipServices")
+        object.removeValue(forKey: "addressCheck")
+        let decoded = try GuardStatus.decode(JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(decoded.ipServices, [])
+        XCTAssertNil(decoded.addressCheck)
+    }
+
+    /// Статус несёт активные сервисы и исход последней проверки адреса — по сервисам.
+    func test_the_status_carries_the_address_check() throws {
+        var withCheck = inputs(phase: .protected(reading))
+        withCheck.ipServices = ["geojs", "myip"]
+        withCheck.addressCheck = AddressCheckReport(
+            readings: [
+                IPServiceReading(id: "geojs", name: "geojs", answer: .address("203.0.113.28")),
+                IPServiceReading(id: "x", name: "myip", answer: .failure(.http(401))),
+            ],
+            checkedAt: moment
+        )
+        let status = GuardStatus(withCheck)
+
+        XCTAssertEqual(status.ipServices, ["geojs", "myip"])
+        let check = try XCTUnwrap(status.addressCheck)
+        XCTAssertEqual(check.outcome, "insufficient")
+        XCTAssertNil(check.address)
+        XCTAssertEqual(check.answers, [
+            .init(name: "geojs", address: "203.0.113.28", failure: nil),
+            .init(name: "myip", address: nil, failure: "Сервис отказал: 401"),
+        ])
+
+        let agreed = AddressCheckReport(
+            readings: [IPServiceReading(id: "geojs", name: "geojs", answer: .address("203.0.113.28"))],
+            checkedAt: moment
+        )
+        withCheck.addressCheck = agreed
+        let agreedStatus = GuardStatus(withCheck)
+        XCTAssertEqual(agreedStatus.addressCheck?.outcome, "agreed")
+        XCTAssertEqual(agreedStatus.addressCheck?.address, "203.0.113.28")
+
+        XCTAssertEqual(try GuardStatus.decode(status.encoded()), status)
     }
 
     /// Строка «Обновление:» — только когда есть что сказать.

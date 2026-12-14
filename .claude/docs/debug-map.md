@@ -38,8 +38,9 @@ anything, and belongs in the section below instead.
   long-lived target silently unkillable, which looks like nothing at all rather than a wrong reason.
 - **A lost verdict right after the tunnel came up or went down** — the traffic carrier changed,
   so the fingerprint changed. Suspects: `KernelRouteProbe` (is the ipinfo host resolved? `out=-`
-  means it is not) and the `PF_ROUTE` subscription. This alone pauses the targets until the probe
-  answers (the same address from geojs-self resumes them into «Помехи» on the new path); it
+  means it is not) and the `PF_ROUTE` subscription. This alone pauses the targets until the check
+  answers (the address services naming the remembered address resume them at once; services silent
+  and ipinfo naming it resume them into «Помехи» on the new path); it
   becomes a kill only via proof or the pause ceiling.
 - **`notWhitelistedIP` / `notWhitelistedCountry` («… не входит в белый список»)** — not a
   malfunction: a non-empty whitelist is in the settings and the exit matched none of it. The list
@@ -48,6 +49,46 @@ anything, and belongs in the section below instead.
   reasons appears depends only on whether the list contains ranges — see `features/geo-whitelist.md`.
 - **`geoUnavailable` / `confirmationUnavailable`** — the boundary answered badly. `GeoProbe`,
   `GeoFailure`, and the rate limits in `decisions/geo-confirmation-services.md`.
+
+## If targets pause with «Сервисы адреса разошлись» (`ipServicesDisagree`)
+
+Not a malfunction of the guard: the address services named different addresses, or they agreed on
+one and ipinfo named another (a group called `ipinfo` in the text). Which exit is ours is unknown,
+so the targets pause; the ceiling then terminates them. Open `checks.json` — one record per attempt
+with the traces of every service first (code, time, raw body) — and the card «Сервисы адреса»
+(`weto ipservice list`): the last address each service named. The usual cause is a service the
+provider releases through another exit than the chosen profile — switch it off
+(`weto ipservice off <name>`) and re-run `runbooks/verify-geo-services.md` for it. Suspects in code:
+`AddressCheck.agreement` / `weto_core::ip_service`, `GuardController.performCheck` +
+`applyLatestNetworkOutcome` (macOS) / `controller.rs` (Linux). A service that answers IPv6 or has no
+JSON field reads as *silent*, not as a disagreement. `decisions/ip-address-services.md`.
+
+## If the guard asks ipinfo too often, or never
+
+Only a new address, an incomplete reading (no confirmed country yet) or silent address services send
+a check to ipinfo; check-log records of trigger `addressChanged` mark the first. An empty ipinfo line
+next to a known address in the popup means the full probe has not run for it yet. The remembered reading is the last
+*verified* address, so a disagreement does not replace it. `GuardController.performCheck`.
+
+## If an update is refused with «Обновление не прошло проверку подписи»
+
+Any platform, any path (macOS helper, `weto update`, Linux app, Windows installer). The reason says
+which step: `релиз не подписан` (no `SHA256SUMS` or `SHA256SUMS.sig` in the release — the CI step
+`Sign checksums` did not run or the files were not published), `подпись не совпала` (the key in the
+code differs from the one CI signed with, or the file changed), `файла <имя> нет в списке
+контрольных сумм` (the asset is not named from the tag's version), `контрольная сумма … не
+совпала` (the download is damaged or replaced). `runbooks/release.md` → «Release signature»;
+`decisions/release-signing-without-team-id.md`.
+
+## If the app cannot update or uninstall the helper (macOS)
+
+`/Library/Logs/weto-helper.log` (and `log show --predicate 'subsystem == "com.weto.helper"'`):
+«соединение отклонено … закрепление приложения (cdhash) не найдено» — no
+`/var/db/weto/client-cdhash`, `postinstall` did not pin the app; «закреплению … нельзя доверять» —
+the file or `/var/db/weto` is not root-owned / is a link / has wide rights. An app re-signed by
+hand has another cdhash and is refused. «Удаление отклонено: нет подтверждения администратора» —
+the password was not given or the right `com.weto.helper.uninstall` is not registered
+(`security authorizationdb read com.weto.helper.uninstall`). `modules/weto-helper.md`.
 
 ## If targets are stopped (SIGSTOP) but weto is not running
 
@@ -198,10 +239,14 @@ known and open, hits the GUI too.
 
 `WetoCLI/Update.swift`, `weto-cli/src/update.rs`, `shared/cli/install.sh`. Asset names must agree
 across `linux/scripts/build.sh`, `macos/scripts/make-cli.sh`, `release.yml` and both readers;
-`SHA256SUMS` must be in the release. «нет терминальной версии для этой системы» = an app-only
+`SHA256SUMS` **and `SHA256SUMS.sig`** must be in the release («Обновление не прошло проверку подписи:
+…» — see the entry below). «нет терминальной версии для этой системы» = an app-only
 release (by design not "available"); «версия этой сборки неизвестна» = a `dev` build.
 «архив … не годится» on macOS = `._weto` / xattrs in the tarball. Linux binary «not found» /
-GLIBC errors on a server = a non-musl build slipped through. `runbooks/release.md`.
+GLIBC errors on a server = a non-musl build slipped through. `sudo weto service install` refusing with
+«Системная служба запускает weto от root, поэтому файл и его каталоги должны принадлежать root…» = the
+binary or one of its directories is not root-owned or is writable by others: install into
+`/usr/local/bin`. `runbooks/release.md`.
 
 ## If the probe times out for minutes while the VPN is fine
 

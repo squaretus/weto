@@ -26,7 +26,7 @@ final class UpdaterServiceTests: XCTestCase {
             reply(state.0, state.1, state.2)
         }
 
-        func uninstallHelper(reply: @escaping (String?) -> Void) { reply(nil) }
+        func uninstallHelper(authorization: Data, reply: @escaping (String?) -> Void) { reply(nil) }
     }
 
     func test_silent_reply_means_the_install_started() {

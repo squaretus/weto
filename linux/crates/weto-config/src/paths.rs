@@ -123,6 +123,12 @@ impl Paths {
         self.config_dir.join("token")
     }
 
+    /// Значения секретных заголовков сервисов адреса — одна защищённая запись
+    /// на установку, рядом с токеном и по тому же правилу каталога.
+    pub fn ip_service_secrets_file(&self) -> PathBuf {
+        self.config_dir.join("ip-service-secrets")
+    }
+
     pub fn journal_file(&self) -> PathBuf {
         self.state_dir.join("journal.json")
     }

@@ -473,7 +473,7 @@ impl HttpGeoProbe {
 ///
 /// Словарь общий с macOS, поэтому коды берутся макосные: формулировка,
 /// которую увидит пользователь, обязана быть одинаковой на обеих платформах.
-fn translate_transport(error: &ureq::Transport) -> GeoFailure {
+pub(crate) fn translate_transport(error: &ureq::Transport) -> GeoFailure {
     use ureq::ErrorKind;
     let code = match error.kind() {
         ErrorKind::Dns => -1003,

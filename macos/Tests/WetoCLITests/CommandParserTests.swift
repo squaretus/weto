@@ -47,6 +47,21 @@ final class CommandParserTests: XCTestCase {
             ("token set", .tokenSet(nil)),
             ("token set abc", .tokenSet("abc")),
             ("token clear", .tokenClear),
+            ("ipservice list", .ipServiceList),
+            ("ipservice test myip", .ipServiceTest("myip")),
+            ("ipservice on myip", .ipServiceOn("myip")),
+            ("ipservice off myip", .ipServiceOff("myip")),
+            ("ipservice remove myip", .ipServiceRemove("myip")),
+            ("ipservice add myip https://myip.example.com/ip",
+             .ipServiceAdd(NewIPService(name: "myip", url: "https://myip.example.com/ip"))),
+            ("ipservice add myip https://myip.example.com/ip --field data.ip --header Accept=text/plain "
+                + "--header X-A=b=c --secret-header X-Key --secret-header X-Two",
+             .ipServiceAdd(NewIPService(
+                name: "myip", url: "https://myip.example.com/ip", field: "data.ip",
+                headers: [.init(name: "Accept", value: "text/plain"), .init(name: "X-A", value: "b=c")],
+                secretHeaders: ["X-Key", "X-Two"]
+             ))),
+            ("ipservice help", .objectHelp(.ipservice)),
             ("service install", .serviceInstall),
             ("service uninstall", .serviceUninstall),
             ("service status", .serviceStatus),
@@ -79,7 +94,7 @@ final class CommandParserTests: XCTestCase {
 
     /// Объект без действия — справка по нему, и это неверные аргументы (код 2).
     func test_an_object_without_an_action_is_its_help() {
-        for object in [CommandObject.target, .vpn, .blacklist, .whitelist, .timeout, .token, .service] {
+        for object in [CommandObject.target, .vpn, .blacklist, .whitelist, .timeout, .token, .ipservice, .service] {
             XCTAssertEqual(usage([object.rawValue]), CommandParser.objectHelp(object), object.rawValue)
         }
         XCTAssertTrue(CommandParser.objectHelp(.vpn).hasPrefix("weto vpn — "))
@@ -138,6 +153,7 @@ final class CommandParserTests: XCTestCase {
           weto whitelist list | add <страна|IP|CIDR> | remove <запись>
           weto timeout   show | set <1|2|5|10>
           weto token     show | set [<токен>] | clear
+          weto ipservice list | add <имя> <url> | test <имя> | on <имя> | off <имя> | remove <имя>
 
         Установка:
           weto service   install | uninstall | status
@@ -161,6 +177,36 @@ final class CommandParserTests: XCTestCase {
         XCTAssertEqual(Command.timeoutSet(.fiveMinutes).invocation, "timeout set 5")
         XCTAssertEqual(Command.tokenSet("s3cret").invocation, "token set")
         XCTAssertEqual(Command.geoAdd(.allowed, "NL").invocation, "whitelist add NL")
+    }
+
+    /// Значения заголовков в подсказку не попадают: она печатается на экран и уходит в логи.
+    func test_the_invocation_of_ipservice_add_drops_header_values() {
+        let command = Command.ipServiceAdd(NewIPService(
+            name: "my ip", url: "https://myip.example.com/ip?x=1", field: "data.ip",
+            headers: [.init(name: "Authorization", value: "Bearer abc123")], secretHeaders: ["X-Key"]
+        ))
+        XCTAssertEqual(
+            command.invocation,
+            "ipservice add 'my ip' 'https://myip.example.com/ip?x=1' --field data.ip "
+                + "--header Authorization=<значение> --secret-header X-Key"
+        )
+        XCTAssertEqual(Command.ipServiceOff("my ip").invocation, "ipservice off 'my ip'")
+    }
+
+    /// Ошибки разбора `ipservice add`: код 2, текст говорит, что не так.
+    func test_wrong_ipservice_arguments_are_usage_errors() {
+        XCTAssertEqual(usage(["ipservice", "add", "only-a-name"]), "не указано: имя и адрес сервиса")
+        XCTAssertEqual(usage(["ipservice", "add", "a", "https://e.example/ip", "--field"]), "у --field нет значения")
+        XCTAssertEqual(usage(["ipservice", "add", "a", "https://e.example/ip", "--header", "no-equals"]),
+                       "заголовок задаётся как Имя=значение")
+        XCTAssertEqual(usage(["ipservice", "add", "a", "https://e.example/ip", "--secret-header", " "]),
+                       "у --secret-header нет имени заголовка")
+        XCTAssertEqual(usage(["ipservice", "add", "a", "https://e.example/ip", "--bogus", "x"]), "неизвестный флаг --bogus")
+        XCTAssertEqual(usage(["ipservice", "on"]), "не указано: имя сервиса")
+        XCTAssertEqual(usage(["ipservice", "off", "a", "b"]),
+                       "неверные аргументы команды «ipservice»\n" + CommandParser.objectHelp(.ipservice))
+        XCTAssertEqual(usage(["ipservice", "frobnicate"]),
+                       "неизвестное действие «frobnicate» у ipservice\n" + CommandParser.objectHelp(.ipservice))
     }
 
     func test_exit_codes_are_the_shared_ones() {

@@ -59,6 +59,8 @@ let package = Package(
                 "WetoCore", "WetoSystem", "WetoShared", "WetoDesign",
                 // Версии и список хостов доставки — общие с обновлятором приложения.
                 .product(name: "UpdateKitCore", package: "UpdateKit"),
+                // Подпись релиза проверяется тем же кодом, что у хелпера.
+                .product(name: "UpdateKitSignature", package: "UpdateKit"),
             ],
             path: "Sources/WetoCLI"
         ),

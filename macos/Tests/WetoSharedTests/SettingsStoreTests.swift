@@ -292,6 +292,116 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertNil(store.tokenBox.value)
     }
 
+    // MARK: - Сервисы адреса
+
+    private func keyed(_ name: String) -> IPService {
+        IPService.custom(
+            name: name, url: "https://\(name).example/ip", jsonField: nil,
+            headers: [
+                IPServiceHeader(name: "Accept", value: "text/plain"),
+                IPServiceHeader(name: "X-Key", secret: true),
+            ]
+        )
+    }
+
+    func test_without_a_stored_list_there_is_one_builtin_service() {
+        let store = makeStore()
+        XCTAssertEqual(store.ipServices, [IPService.geojs])
+        XCTAssertEqual(store.activeIPServices.map(\.name), ["geojs"])
+    }
+
+    func test_the_list_survives_a_restart_and_secret_values_stay_out_of_defaults() throws {
+        let secrets = InMemorySecretStore()
+        let first = SettingsStore(defaults: defaults, secrets: secrets)
+        let service = keyed("myip")
+        XCTAssertTrue(first.addIPService(service, secretValues: ["X-Key": "k3y-value-77"]).isSuccess)
+
+        let stored = try XCTUnwrap(defaults.string(forKey: "ipServices"))
+        XCTAssertFalse(stored.contains("k3y-value-77"), "значение секрета в настройки не пишется")
+        let record = try XCTUnwrap(secrets.read(account: Constants.ipServiceSecretsAccount))
+        XCTAssertTrue(record.contains("k3y-value-77"))
+        XCTAssertTrue(record.contains(service.id))
+
+        let second = SettingsStore(defaults: defaults, secrets: secrets)
+        XCTAssertEqual(second.ipServices.map(\.name), ["geojs", "myip"])
+        let request = second.ipServiceRequest(for: try XCTUnwrap(second.ipService(named: "myip")))
+        XCTAssertEqual(request.headers, ["Accept": "text/plain", "X-Key": "k3y-value-77"])
+        XCTAssertEqual(request.url, "https://myip.example/ip")
+    }
+
+    func test_the_invariants_hold_in_the_store() {
+        let store = makeStore()
+        XCTAssertEqual(store.setIPServiceEnabled(IPService.builtinID, false).failureValue, .lastActive)
+        XCTAssertEqual(store.removeIPService(IPService.builtinID).failureValue, .builtinRemoval)
+        XCTAssertEqual(store.addIPService(keyed("GeoJS")).failureValue, .duplicateName)
+
+        XCTAssertTrue(store.addIPService(keyed("myip")).isSuccess)
+        XCTAssertTrue(store.setIPServiceEnabled(IPService.builtinID, false).isSuccess)
+        let myip = store.ipService(named: "myip")!
+        XCTAssertEqual(store.setIPServiceEnabled(myip.id, false).failureValue, .lastActive)
+        XCTAssertTrue(store.removeIPService(myip.id).isSuccess)
+        XCTAssertEqual(store.activeIPServices.map(\.name), ["geojs"], "встроенный включился сам")
+    }
+
+    /// Секретные значения не приняты хранилищем — сервис не добавляется: без ключа он только отказывал бы.
+    func test_a_service_is_not_added_when_the_secrets_are_not_saved() {
+        let store = SettingsStore(defaults: defaults, secrets: FailingSecretStore())
+        let result = store.addIPService(keyed("myip"), secretValues: ["X-Key": "k3y"])
+        guard case .failure(.secretsNotSaved) = result else { return XCTFail("\(result)") }
+        XCTAssertEqual(store.ipServices.map(\.name), ["geojs"])
+    }
+
+    func test_removing_a_service_forgets_its_secret_values() {
+        let secrets = InMemorySecretStore()
+        let store = SettingsStore(defaults: defaults, secrets: secrets)
+        _ = store.addIPService(keyed("myip"), secretValues: ["X-Key": "k3y-value-77"])
+        _ = store.removeIPService(store.ipService(named: "myip")!.id)
+
+        XCTAssertFalse((secrets.read(account: Constants.ipServiceSecretsAccount) ?? "").contains("k3y-value-77"))
+    }
+
+    /// Запись секретов не разобралась: охрана читает её как пустую, но писать поверх нельзя —
+    /// пустая перезапись стёрла бы то, что в ней было, вместе с чужими значениями.
+    func test_a_corrupted_secrets_record_is_never_overwritten() {
+        let secrets = InMemorySecretStore()
+        secrets.write("{не json", account: Constants.ipServiceSecretsAccount)
+        let store = SettingsStore(defaults: defaults, secrets: secrets)
+
+        let result = store.addIPService(keyed("myip"), secretValues: ["X-Key": "k3y"])
+
+        guard case .failure(.secretsNotSaved) = result else { return XCTFail("\(result)") }
+        XCTAssertEqual(secrets.read(account: Constants.ipServiceSecretsAccount), "{не json")
+        XCTAssertEqual(store.ipServices.map(\.name), ["geojs"], "сервис без своего ключа не добавляется")
+
+        // Сервис без секретных значений ничего не пишет и добавляется как обычно.
+        XCTAssertTrue(store.addIPService(keyed("plain")).isSuccess)
+        XCTAssertTrue(store.removeIPService(store.ipService(named: "plain")!.id).isSuccess)
+        XCTAssertEqual(secrets.read(account: Constants.ipServiceSecretsAccount), "{не json")
+    }
+
+    /// Правка списка — не изменение конфигурации охраны: цели и вердикт она не трогает.
+    func test_editing_the_list_is_not_a_guard_configuration_change() {
+        let store = makeStore()
+        var changes: [GuardConfigurationChange] = []
+        store.onGuardConfigurationChange { changes.append($0) }
+
+        _ = store.addIPService(keyed("myip"))
+        _ = store.setIPServiceEnabled(IPService.builtinID, false)
+        _ = store.removeIPService(store.ipService(named: "myip")!.id)
+
+        XCTAssertTrue(changes.isEmpty)
+    }
+
+    func test_a_list_written_by_another_process_is_picked_up_without_a_change_event() {
+        let first = makeStore()
+        let second = makeStore()
+        _ = second.addIPService(keyed("myip"))
+
+        let changed = first.reloadFromDefaults()
+        XCTAssertTrue(changed.isEmpty)
+        XCTAssertEqual(first.ipServices.map(\.name), ["geojs", "myip"])
+    }
+
     // MARK: - Белый список
 
     func test_allowed_country_entry_is_normalised_and_stored() {

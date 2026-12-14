@@ -24,13 +24,14 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # Обновление: сверка версий и доверенные хосты — общие с обновлятором
 # приложения; свой здесь только ассет (`tar.gz`: на сервере может не быть
-# zstd) и сумма из `SHA256SUMS`. TLS у ureq — rustls: бинарник собирается
-# статически под musl и не тянет libssl.
+# zstd), а подпись и сумма из `SHA256SUMS` проверяются кодом `weto-update`.
+# TLS у ureq — rustls: бинарник собирается статически под musl и не тянет libssl.
 weto-update = { path = "../weto-update" }
 ureq = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
-sha2 = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Подпись тестового релиза; тот же ring, что у weto-update.
+ring = "0.17"

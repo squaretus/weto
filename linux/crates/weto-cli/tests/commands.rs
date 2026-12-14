@@ -227,6 +227,7 @@ weto — охрана целей по VPN из терминала
   weto whitelist list | add <страна|IP|CIDR> | remove <запись>
   weto timeout   show | set <1|2|5|10>
   weto token     show | set [<токен>] | clear
+  weto ipservice list | add <имя> <url> | test <имя> | on <имя> | off <имя> | remove <имя>
 
 Установка:
   weto service   install | uninstall | status

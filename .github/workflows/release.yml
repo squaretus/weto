@@ -208,12 +208,15 @@ jobs:
     needs: [version, macos, linux, windows]
     runs-on: ubuntu-24.04
     steps:
-      # Нужен только установщик терминальной версии: он публикуется ассетом
-      # `install.sh`, чтобы команда установки из README всегда брала скрипт
-      # того же релиза, что и бинарник.
+      # Нужны установщик терминальной версии и открытый ключ релизов.
+      # Установщик публикуется ассетом `install.sh`, чтобы команда установки
+      # из README всегда брала скрипт того же релиза, что и бинарник;
+      # ключом проверяется подпись, которую CI ставит под SHA256SUMS.
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: shared/cli/install.sh
+          sparse-checkout: |
+            shared/cli/install.sh
+            shared/release/signing-public-key.txt
           sparse-checkout-cone-mode: false
 
       - uses: actions/download-artifact@v4
@@ -233,6 +236,37 @@ jobs:
           cd release
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
+
+      # Подпись Ed25519 поверх точных байтов SHA256SUMS: 64 сырых байта в
+      # SHA256SUMS.sig. Её проверяют все пути обновления всех платформ,
+      # и релиз без неё не ставится нигде, поэтому нет секрета или не сошлась
+      # проверка открытым ключом из репозитория — джоба падает, и релиз не выходит.
+      # Закрытый ключ живёт только во временном файле 0600 и не печатается.
+      - name: Sign checksums
+        env:
+          SIGNING_KEY: ${{ secrets.WETO_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::Секрет WETO_RELEASE_SIGNING_KEY не задан: неподписанный релиз не публикуется"
+            exit 1
+          fi
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -f "$work/key.pem" "$work/public.der"; rmdir "$work"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$work/key.pem"
+          openssl pkeyutl -sign -inkey "$work/key.pem" -rawin \
+            -in release/SHA256SUMS -out release/SHA256SUMS.sig
+          rm -f "$work/key.pem"
+
+          # Проверка открытым ключом из репозитория: префикс SubjectPublicKeyInfo
+          # Ed25519 и 32 байта ключа из shared/release/signing-public-key.txt.
+          { printf '\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00'
+            base64 -d < shared/release/signing-public-key.txt; } > "$work/public.der"
+          test "$(wc -c < "$work/public.der")" -eq 44
+          test "$(wc -c < release/SHA256SUMS.sig)" -eq 64
+          openssl pkeyutl -verify -pubin -inkey "$work/public.der" -keyform DER -rawin \
+            -in release/SHA256SUMS -sigfile release/SHA256SUMS.sig
 
       # Релиз в этот же репозиторий — источник автообновления всех платформ.
       - name: Create release

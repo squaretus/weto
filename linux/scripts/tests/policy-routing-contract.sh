@@ -49,7 +49,7 @@ if [ "$KERNEL" != "$IFACE" ]; then
 fi
 
 if [ "$PROBED" != "$KERNEL" ]; then
-    echo "НАРУШЕНИЕ: проба назвала «$PROBED», ядро выпускает трафик через «$KERNEL»" >&2
+    echo "НАРУШЕНИЕ: проба назвала «${PROBED}», ядро выпускает трафик через «${KERNEL}»" >&2
     exit 1
 fi
 

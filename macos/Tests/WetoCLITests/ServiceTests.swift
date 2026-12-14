@@ -123,6 +123,93 @@ final class ServiceTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: h.paths.servicePlist.path))
     }
 
+    /// Системная служба — это root, запускающий файл: бинарник и каталоги над ним,
+    /// которые может подменить не-root, превращают установку в повышение прав.
+    /// Текст отказа одинаков на обеих платформах.
+    func test_a_root_install_refuses_a_binary_that_others_can_replace() {
+        h.isRoot = true
+        h.untrustedComponent = "/Users/me/bin"
+
+        XCTAssertEqual(h.run("service install"), ExitCode.failure)
+
+        XCTAssertEqual(h.output.errors, [
+            "Системная служба запускает weto от root, поэтому файл и его каталоги должны "
+                + "принадлежать root и быть закрыты для записи остальным: /Users/me/bin. "
+                + "Установите weto в /usr/local/bin.",
+        ])
+        XCTAssertTrue(h.output.lines.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: h.paths.servicePlist.path), "plist записан")
+        XCTAssertTrue(h.launchctl.calls.isEmpty, "launchctl вызван")
+    }
+
+    /// Пользовательская служба живёт под тем же пользователем, что и бинарник.
+    func test_a_user_install_does_not_care_who_owns_the_binary() {
+        h.untrustedComponent = "/Users/me/bin"
+        XCTAssertEqual(h.run("service install"), ExitCode.success)
+    }
+
+    /// Проверка на настоящих файлах: «свой» владелец — тот, кто запустил тест,
+    /// и по нему же ловится «чужой» — root в тесте не нужен.
+    func test_the_ownership_check_names_the_first_open_component() throws {
+        func mode(_ path: String, _ bits: mode_t) { XCTAssertEqual(chmod(path, bits), 0, path) }
+        /// `top/a/b/weto`: у каждого уровня права 0755, владелец — мы.
+        func tree() throws -> (top: String, binary: String, a: String, me: uid_t, cleanup: () -> Void) {
+            let top = FileManager.default.temporaryDirectory
+                .appendingPathComponent("weto-owner-\(UUID().uuidString)").resolvingSymlinksInPath()
+            let binary = top.appendingPathComponent("a/b/weto")
+            try FileManager.default.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: binary)
+            for path in [top, top.appendingPathComponent("a"), top.appendingPathComponent("a/b"), binary] {
+                mode(path.path, 0o755)
+            }
+            return (top.path, binary.path, top.appendingPathComponent("a").path, getuid(),
+                    { try? FileManager.default.removeItem(at: top) })
+        }
+        func check(_ t: (top: String, binary: String, a: String, me: uid_t, cleanup: () -> Void), owner: uid_t) -> String? {
+            ServiceManager.untrustedComponent(executable: t.binary, owner: owner, top: t.top)
+        }
+
+        // Закрытая цепочка нужного владельца доверена.
+        let closed = try tree(); defer { closed.cleanup() }
+        XCTAssertNil(check(closed, owner: closed.me))
+
+        // Каталог, открытый на запись группе или всем, называется.
+        for bits: mode_t in [0o775, 0o757, 0o777] {
+            let open = try tree(); defer { open.cleanup() }
+            mode(open.a, bits)
+            XCTAssertEqual(check(open, owner: open.me), open.a, "режим \(String(bits, radix: 8))")
+        }
+
+        // Бинарник, открытый на запись, называется сам.
+        let writable = try tree(); defer { writable.cleanup() }
+        mode(writable.binary, 0o666)
+        XCTAssertEqual(check(writable, owner: writable.me), writable.binary)
+
+        // Чужой владелец — с самого бинарника.
+        let foreign = try tree(); defer { foreign.cleanup() }
+        XCTAssertEqual(check(foreign, owner: foreign.me + 1), foreign.binary)
+
+        // Не читается — не доверен.
+        try FileManager.default.removeItem(atPath: foreign.binary)
+        XCTAssertEqual(check(foreign, owner: foreign.me), foreign.binary)
+    }
+
+    /// Симлинк в `ProgramArguments` launchd пройдёт сам: подменить можно то, на что он ведёт.
+    func test_the_ownership_check_follows_symlinks() throws {
+        let top = FileManager.default.temporaryDirectory
+            .appendingPathComponent("weto-link-\(UUID().uuidString)").resolvingSymlinksInPath()
+        defer { try? FileManager.default.removeItem(at: top) }
+        let open = top.appendingPathComponent("open")
+        try FileManager.default.createDirectory(at: open, withIntermediateDirectories: true)
+        let real = open.appendingPathComponent("weto")
+        try Data().write(to: real)
+        chmod(top.path, 0o755); chmod(open.path, 0o777); chmod(real.path, 0o755)
+        let link = top.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: real)
+
+        XCTAssertEqual(ServiceManager.untrustedComponent(executable: link.path, owner: getuid(), top: top.path), open.path)
+    }
+
     /// Бинарник из каталога сборки сменится при пересборке — сервис поднимал бы не то.
     func test_install_from_a_build_directory_warns() {
         XCTAssertTrue(ServiceManager.isInsideBuildDirectory("/src/weto/macos/.build/debug/weto"))

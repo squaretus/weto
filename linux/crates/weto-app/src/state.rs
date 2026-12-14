@@ -19,8 +19,12 @@ use weto_config::paths::Paths;
 use weto_config::settings::Theme;
 use weto_core::terminal::TerminalHost;
 use weto_guard::controller::{GuardController, GuardSnapshot};
-use weto_guard::runtime::{os_version, spawn_guard, system_controller, CheckWriter, JournalWriter};
+use weto_guard::runtime::{
+    os_version, spawn_guard, system_controller, system_ip_checker, CheckWriter, JournalWriter,
+};
 use weto_guard::shared_settings::{SettingsSource, SharedSettings};
+use weto_sys::header_secrets::HeaderSecretStore;
+use weto_sys::ip_check::IpChecking;
 use weto_sys::network_events::NetlinkEventSource;
 use weto_sys::notifications::DesktopNotifier;
 use weto_sys::process_registry::{ProcRegistry, ProcessRegistryReading};
@@ -43,6 +47,14 @@ pub struct AppState {
     /// окно, главный цикл забирает её своим тактом: окна из чужого потока
     /// не открывают.
     open_requests: Mutex<std::sync::mpsc::Receiver<()>>,
+    /// Запрос к одному сервису адреса из окна («Проверить» при добавлении). Охрана
+    /// ходит к сервисам своим клиентом; у окна свой — тот же тип, но подменяемый
+    /// в тесте, где настоящая сеть ни при чём.
+    ip_checker: Mutex<Arc<dyn IpChecking>>,
+    /// Снимок охраны, подставленный тестом: окна читают состояние охраны только
+    /// через `snapshot()`, а настоящую охрану в тесте окна не поднять — у неё
+    /// netlink, `/proc` и сеть.
+    pinned_snapshot: Mutex<Option<GuardSnapshot>>,
 }
 
 impl AppState {
@@ -71,6 +83,8 @@ impl AppState {
             Box::new(CheckWriter::new(paths.clone(), checks.clone())),
         ));
 
+        let ip_checker: Arc<dyn IpChecking> = Arc::new(system_ip_checker(&paths));
+
         Arc::new(AppState {
             paths,
             settings,
@@ -80,10 +94,40 @@ impl AppState {
             terminal: Box::new(DesktopTerminalActivator::new()),
             registry: Box::new(ProcRegistry::new()),
             open_requests: Mutex::new(open_requests),
+            ip_checker: Mutex::new(ip_checker),
+            pinned_snapshot: Mutex::new(None),
         })
     }
 
+    /// Закрепляет снимок охраны, который дальше отдаёт `snapshot()`, — только для
+    /// тестов окон: состояние «сервисы разошлись» живой охране не заказать.
+    pub fn pin_snapshot(&self, snapshot: GuardSnapshot) {
+        *self.pinned_snapshot.lock().expect("снимок") = Some(snapshot);
+    }
+
+    pub fn ip_checker(&self) -> Arc<dyn IpChecking> {
+        self.ip_checker
+            .lock()
+            .expect("клиент сервисов адреса")
+            .clone()
+    }
+
+    /// Подмена клиента сервисов адреса — только для тестов окна.
+    pub fn set_ip_checker(&self, checker: Arc<dyn IpChecking>) {
+        *self.ip_checker.lock().expect("клиент сервисов адреса") = checker;
+    }
+
+    /// Значения секретных заголовков сервисов адреса: файл рядом с токеном, `0600`.
+    pub fn header_secrets(&self) -> HeaderSecretStore {
+        HeaderSecretStore::new(Box::new(FileSecretStore::new(
+            self.paths.ip_service_secrets_file(),
+        )))
+    }
+
     pub fn snapshot(&self) -> GuardSnapshot {
+        if let Some(pinned) = self.pinned_snapshot.lock().expect("снимок").clone() {
+            return pinned;
+        }
         self.controller.snapshot()
     }
 

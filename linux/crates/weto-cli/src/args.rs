@@ -26,18 +26,20 @@ pub enum Object {
     Whitelist,
     Timeout,
     Token,
+    IpService,
     Service,
     Update,
 }
 
 impl Object {
-    pub const ALL: [Object; 8] = [
+    pub const ALL: [Object; 9] = [
         Object::Target,
         Object::Vpn,
         Object::Blacklist,
         Object::Whitelist,
         Object::Timeout,
         Object::Token,
+        Object::IpService,
         Object::Service,
         Object::Update,
     ];
@@ -50,6 +52,7 @@ impl Object {
             Object::Whitelist => "whitelist",
             Object::Timeout => "timeout",
             Object::Token => "token",
+            Object::IpService => "ipservice",
             Object::Service => "service",
             Object::Update => "update",
         }
@@ -91,6 +94,12 @@ pub enum Command {
     TokenSet(Option<String>),
     TokenClear,
     TokenShow,
+    IpServiceList,
+    IpServiceAdd(NewIpService),
+    IpServiceTest(String),
+    IpServiceOn(String),
+    IpServiceOff(String),
+    IpServiceRemove(String),
     ServiceInstall,
     ServiceUninstall,
     ServiceStatus,
@@ -100,6 +109,18 @@ pub enum Command {
     Help,
     /// Справка по одному объекту: `weto vpn help`, `weto help vpn`.
     ObjectHelp(Object),
+}
+
+/// Сервис адреса из `ipservice add`: что задал пользователь, до проверки.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewIpService {
+    pub name: String,
+    pub url: String,
+    pub field: Option<String>,
+    /// Обычные заголовки: имя и значение.
+    pub headers: Vec<(String, String)>,
+    /// Секретные: только имена, значения придут со стандартного ввода по порядку.
+    pub secret_headers: Vec<String>,
 }
 
 /// Неверные аргументы: код 2, текст — в stderr. Без команды вовсе за текстом
@@ -141,6 +162,7 @@ weto — охрана целей по VPN из терминала
   weto whitelist list | add <страна|IP|CIDR> | remove <запись>
   weto timeout   show | set <1|2|5|10>
   weto token     show | set [<токен>] | clear
+  weto ipservice list | add <имя> <url> | test <имя> | on <имя> | off <имя> | remove <имя>
 
 Установка:
   weto service   install | uninstall | status
@@ -208,6 +230,21 @@ weto token — токен ipinfo
   weto token show                   только «задан» / «не задан», сам токен не печатается
   weto token set [<токен>]          без аргумента — читает строку из stdin (не светить токен в истории)
   weto token clear
+"
+        }
+        Object::IpService => {
+            "\
+weto ipservice — сервисы адреса: откуда охрана каждые 5 секунд узнаёт внешний IPv4
+  weto ipservice list               сервисы, их состояние, последний адрес и согласие
+  weto ipservice add <имя> <url> [--field <путь>] [--header <Имя>=<значение>]... [--secret-header <Имя>]...
+                                    сначала проверяет сервис и добавляет, только если он годится;
+                                    --field — путь к полю JSON через точку (без него весь ответ — адрес);
+                                    значения --secret-header читаются из stdin по строке на флаг
+                                    (с терминала — без эха)
+  weto ipservice test <имя>         проверить сервис, ничего не меняя
+  weto ipservice on <имя>
+  weto ipservice off <имя>          последний активный выключить нельзя
+  weto ipservice remove <имя>       встроенный geojs удалить нельзя
 "
         }
         Object::Service => {
@@ -384,6 +421,15 @@ fn parse_object(object: Object, rest: &[&str]) -> Result<Command, UsageError> {
             }),
             _ => None,
         },
+        Object::IpService => match action {
+            "list" => Some(none(tail, Command::IpServiceList)),
+            "add" => Some(parse_ip_service_add(tail)),
+            "test" => Some(single(tail, "имя сервиса").map(Command::IpServiceTest)),
+            "on" => Some(single(tail, "имя сервиса").map(Command::IpServiceOn)),
+            "off" => Some(single(tail, "имя сервиса").map(Command::IpServiceOff)),
+            "remove" => Some(single(tail, "имя сервиса").map(Command::IpServiceRemove)),
+            _ => None,
+        },
         Object::Service => match action {
             "install" => Some(none(tail, Command::ServiceInstall)),
             "uninstall" => Some(none(tail, Command::ServiceUninstall)),
@@ -403,6 +449,42 @@ fn parse_object(object: Object, rest: &[&str]) -> Result<Command, UsageError> {
             object.name()
         ))),
     }
+}
+
+/// `add <имя> <url> [--field <путь>] [--header <Имя>=<значение>]... [--secret-header <Имя>]...`
+fn parse_ip_service_add(tail: &[&str]) -> Result<Command, Problem> {
+    let usage = |text: &str| Problem::Usage(UsageError::new(text));
+    let [name, url, flags @ ..] = tail else {
+        return Err(Problem::Missing("имя и адрес сервиса"));
+    };
+    let mut service = NewIpService {
+        name: name.to_string(),
+        url: url.to_string(),
+        field: None,
+        headers: Vec::new(),
+        secret_headers: Vec::new(),
+    };
+    let mut flags = flags.iter();
+    while let Some(&flag) = flags.next() {
+        let Some(&value) = flags.next() else {
+            return Err(usage(&format!("у {flag} нет значения")));
+        };
+        match flag {
+            "--field" => service.field = Some(value.to_string()),
+            "--header" => match value.split_once('=') {
+                Some((header, text)) if !header.trim().is_empty() => service
+                    .headers
+                    .push((header.trim().to_string(), text.to_string())),
+                _ => return Err(usage("заголовок задаётся как Имя=значение")),
+            },
+            "--secret-header" if !value.trim().is_empty() => {
+                service.secret_headers.push(value.trim().to_string())
+            }
+            "--secret-header" => return Err(usage("у --secret-header нет имени заголовка")),
+            other => return Err(usage(&format!("неизвестный флаг {other}"))),
+        }
+    }
+    Ok(Command::IpServiceAdd(service))
 }
 
 impl Command {
@@ -467,6 +549,30 @@ impl Command {
             Command::TokenSet(_) => "token set".to_string(),
             Command::TokenClear => "token clear".to_string(),
             Command::TokenShow => "token show".to_string(),
+            Command::IpServiceList => "ipservice list".to_string(),
+            // Значения заголовков в подсказку не попадают: она печатается на экран
+            // и уходит в логи, а в обычном заголовке тоже бывает ключ.
+            Command::IpServiceAdd(service) => {
+                let mut text = format!(
+                    "ipservice add {} {}",
+                    quoted(&service.name),
+                    quoted(&service.url)
+                );
+                if let Some(field) = &service.field {
+                    text.push_str(&format!(" --field {}", quoted(field)));
+                }
+                for (name, _) in &service.headers {
+                    text.push_str(&format!(" --header {}=<значение>", quoted(name)));
+                }
+                for name in &service.secret_headers {
+                    text.push_str(&format!(" --secret-header {}", quoted(name)));
+                }
+                text
+            }
+            Command::IpServiceTest(name) => format!("ipservice test {}", quoted(name)),
+            Command::IpServiceOn(name) => format!("ipservice on {}", quoted(name)),
+            Command::IpServiceOff(name) => format!("ipservice off {}", quoted(name)),
+            Command::IpServiceRemove(name) => format!("ipservice remove {}", quoted(name)),
             Command::ServiceInstall => "service install".to_string(),
             Command::ServiceUninstall => "service uninstall".to_string(),
             Command::ServiceStatus => "service status".to_string(),

@@ -131,7 +131,11 @@ fn the_settings_page_matches_the_macos_cards() {
         .into_iter()
         .filter(|label| label.has_css_class("weto-error"))
         .collect();
-    assert_eq!(errors.len(), 4, "токен, два списка и обслуживание");
+    assert_eq!(
+        errors.len(),
+        5,
+        "токен, сервисы адреса, два списка и обслуживание"
+    );
     for error in &errors {
         let row = error.parent().expect("ошибка без строки");
         assert!(row.has_css_class("weto-row"), "ошибка без паддинга строки");

@@ -16,6 +16,11 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use crate::layout::{staging_dir, Layout};
 #[cfg(target_os = "linux")]
+use crate::signature::{linux_archive_name, release_public_key};
+use crate::signature::{
+    sha256_file_hex, verified_checksum, SignatureFailure, SIGNATURE_ASSET, SUMS_ASSET,
+};
+#[cfg(target_os = "linux")]
 use crate::version::Version;
 
 /// Фаза установки. Незнакомый код на macOS читается как «идёт установка»,
@@ -40,6 +45,70 @@ pub enum InstallError {
     Unpack(String),
     #[error("не переключить версию: {0}")]
     Activate(String),
+    /// Подпись релиза не сошлась или её нет: текст общий для всех платформ.
+    #[error("{}", .0.text())]
+    Signature(SignatureFailure),
+}
+
+/// Имя ассета в адресе — последний сегмент пути, и оно обязано быть ровно
+/// тем, что построено из версии тега: иначе старый подписанный ассет
+/// выдавался бы за новый.
+pub fn names_the_asset(url: &str, name: &str) -> bool {
+    url.rsplit_once('/').is_some_and(|(_, last)| last == name)
+}
+
+/// Потолок файлов подписи: `SHA256SUMS` — килобайты, а поток мусора — не наш релиз.
+const SIGNATURE_FILE_LIMIT: u64 = 1024 * 1024;
+
+/// Ожидаемая сумма ассета — только по подписанному `SHA256SUMS` того же релиза.
+///
+/// `SHA256SUMS` и `SHA256SUMS.sig` лежат рядом с ассетом, на тех же доверенных
+/// хостах. Нет любого из них — релиз не подписан; подпись не сошлась с ключом
+/// или имени нет в списке — отказ. Вызывается до загрузки самого ассета.
+pub fn signed_checksum(
+    asset_url: &str,
+    asset_name: &str,
+    public_key: &[u8],
+) -> Result<String, InstallError> {
+    let (directory, _) = asset_url
+        .rsplit_once('/')
+        .ok_or_else(|| InstallError::UntrustedHost(asset_url.to_string()))?;
+    let fetch = |file: &str| {
+        fetch_small(&format!("{directory}/{file}"))
+            .map_err(InstallError::Download)?
+            .ok_or(InstallError::Signature(SignatureFailure::Unsigned))
+    };
+    let sums = fetch(SUMS_ASSET)?;
+    let signature = fetch(SIGNATURE_ASSET)?;
+    verified_checksum(public_key, &sums, &signature, asset_name).map_err(InstallError::Signature)
+}
+
+/// Сумма скачанного файла совпала с подписанной. Не совпала — файл удаляет вызывающий.
+pub fn verify_downloaded(file: &Path, name: &str, expected: &str) -> Result<(), InstallError> {
+    let actual = sha256_file_hex(file).map_err(|e| InstallError::Download(e.to_string()))?;
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(InstallError::Signature(SignatureFailure::ChecksumMismatch(
+            name.to_string(),
+        )))
+    }
+}
+
+/// Небольшой файл целиком. `None` — сервер ответил 404: файла в релизе нет.
+fn fetch_small(url: &str) -> Result<Option<Vec<u8>>, String> {
+    let response = match download_agent().get(url).call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut body = Vec::new();
+    response
+        .into_reader()
+        .take(SIGNATURE_FILE_LIMIT)
+        .read_to_end(&mut body)
+        .map_err(|e| e.to_string())?;
+    Ok(Some(body))
 }
 
 /// Хосты доставки релизов GitHub. Список тот же, что в `ReleasePackageURL`
@@ -81,6 +150,10 @@ pub struct Installer {
     layout: Layout,
     cache_dir: PathBuf,
     progress: Arc<AtomicU64>,
+    /// Ключ, которым проверяется подпись релиза. У приложения он один — ключ
+    /// релизов; подменяется только в тестах.
+    release_key: Vec<u8>,
+    any_host: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -90,7 +163,17 @@ impl Installer {
             layout,
             cache_dir,
             progress: Arc::new(AtomicU64::new(0)),
+            release_key: release_public_key(),
+            any_host: false,
         }
+    }
+
+    /// Только для тестов: сервер тестов — localhost и подписывает своим ключом.
+    /// У приложения этого пути нет — оно доверяет хостам GitHub и ключу релизов.
+    pub fn trusting_any_host_with_key_for_tests(mut self, key: Vec<u8>) -> Installer {
+        self.release_key = key;
+        self.any_host = true;
+        self
     }
 
     /// Доля скачанного в тысячных. Честная только на загрузке: распаковка
@@ -100,7 +183,9 @@ impl Installer {
     }
 
     pub fn install(&self, version: &Version, archive_url: &str) -> Result<(), InstallError> {
-        if !is_trusted_url(archive_url, ".tar.zst") {
+        let name = linux_archive_name(version, std::env::consts::ARCH);
+        let trusted = self.any_host || is_trusted_url(archive_url, ".tar.zst");
+        if !trusted || !names_the_asset(archive_url, &name) {
             return Err(InstallError::UntrustedHost(archive_url.to_string()));
         }
 
@@ -111,7 +196,7 @@ impl Installer {
         harden(&self.cache_dir);
 
         let archive = self.cache_dir.join(format!("weto-{version}.tar.zst"));
-        let result = self.run(version, archive_url, &archive);
+        let result = self.run(version, archive_url, &name, &archive);
 
         // Скачанное не остаётся на диске ни при успехе, ни при провале.
         let _ = std::fs::remove_file(&archive);
@@ -122,11 +207,15 @@ impl Installer {
         &self,
         version: &Version,
         archive_url: &str,
+        name: &str,
         archive: &Path,
     ) -> Result<(), InstallError> {
         self.progress.store(0, Ordering::Relaxed);
+        // Подпись — до загрузки: у неподписанного релиза архив не качается вовсе.
+        let expected = signed_checksum(archive_url, name, &self.release_key)?;
         download(archive_url, archive, Some(&self.progress))
             .map_err(|e| InstallError::Download(e.to_string()))?;
+        verify_downloaded(archive, name, &expected)?;
 
         let target = self.layout.install_dir(version);
         let staging = staging_dir(&target);

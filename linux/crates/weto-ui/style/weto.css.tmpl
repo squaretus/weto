@@ -161,6 +161,11 @@
     font-feature-settings: "tnum";
 }
 
+/* «Нет ответа» у сервиса адреса. Два класса — чтобы решал не порядок правил. */
+.weto-data-value.warn {
+    color: {{amber}};
+}
+
 /* --- Сегменты ----------------------------------------------------------- */
 
 .weto-segments {
@@ -274,6 +279,32 @@
     padding: {{space1}};
     min-height: 0;
     min-width: 0;
+}
+
+/* Включённая иконка-переключатель (замок секретного заголовка) — акцентом. */
+.weto-icon-button:checked {
+    color: {{violet}};
+}
+
+/* Действие-ссылка внутри карточки. */
+.weto-text-link {
+    font-size: {{fontValueSize}};
+    font-weight: {{fontLabelWeight}};
+    color: {{violet}};
+    background: none;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+    min-height: 0;
+}
+
+.weto-text-link:hover {
+    text-decoration: underline;
+}
+
+.weto-text-link:focus-visible {
+    outline: 2px solid {{violet}};
+    outline-offset: 1px;
 }
 
 .weto-tile-button {
@@ -557,6 +588,44 @@ popover.weto-hint-popover > arrow {
     color: {{faint}};
     font-feature-settings: "tnum";
 }
+
+/* --- Ответ сервиса адреса ----------------------------------------------- */
+
+/* Сырой ответ: подложка `sunk`, моноширинный шрифт данных, цвет `dim`. Подложку
+   и рамку держит прокручиваемая область, поля — сама подпись, иначе прокрутка
+   упиралась бы в край рамки. */
+.weto-response {
+    background-color: {{sunk}};
+    border: 1px solid {{sunkLine}};
+    border-radius: {{radiusPill}};
+}
+
+.weto-response-text {
+    font-family: monospace;
+    font-size: {{fontDataSize}};
+    color: {{dim}};
+    padding: {{space3}} 11px;
+}
+
+/* Зонды цвета выделения найденного адреса: Pango не знает CSS, поэтому
+   компонент читает значения отсюда. Сами они не рисуются. */
+.weto-response-ink {
+    color: {{ink}};
+}
+
+.weto-response-mark {
+    color: alpha({{violet}}, 0.28);
+}
+
+/* Вывод проверки сервиса. Два класса у тона — чтобы решал не порядок правил. */
+.weto-note {
+    font-size: {{fontCaptionSize}};
+    font-weight: {{fontLabelWeight}};
+}
+
+.weto-note.ok { color: {{green}}; }
+.weto-note.warn { color: {{amber}}; }
+.weto-note.bad { color: {{red}}; }
 
 /* --- Баннер ------------------------------------------------------------- */
 

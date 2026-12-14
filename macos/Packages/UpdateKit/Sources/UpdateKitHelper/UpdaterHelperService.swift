@@ -9,21 +9,34 @@ public final class UpdaterHelperService: NSObject, NSXPCListenerDelegate, Update
 
     private let configuration: UpdateFeedConfiguration
     private let authorization: ClientAuthorization
+    private let uninstallAuthorizer: UninstallAuthorizing
     private let logger: HelperLogger
     private let state = HelperInstallState()
     private let flow: HelperUpdateFlow
 
-    public init(configuration: UpdateFeedConfiguration) {
+    /// `uninstallAuthorizer` и `trustedOwner` подставляют только тесты: в бою право
+    /// проверяет система, а владелец каталогов и закрепления — root.
+    public init(
+        configuration: UpdateFeedConfiguration,
+        uninstallAuthorizer: UninstallAuthorizing? = nil,
+        trustedOwner: uid_t = 0
+    ) {
         self.configuration = configuration
-        self.authorization = ClientAuthorization(configuration: configuration)
+        self.authorization = ClientAuthorization(configuration: configuration, owner: trustedOwner)
+        self.uninstallAuthorizer = uninstallAuthorizer
+            ?? SystemUninstallAuthorizer(rightName: configuration.uninstallRightName)
 
-        let logger = HelperLogger(subsystem: configuration.logSubsystem)
+        let logger = HelperLogger(
+            subsystem: configuration.logSubsystem, filePath: configuration.logFilePath
+        )
         self.logger = logger
 
         let state = self.state
         let checker = ReleaseChecker(configuration: configuration)
-        let downloader = PackageDownloader(configuration: configuration)
+        let fetcher = ReleaseAssetFetcher(configuration: configuration)
+        let downloader = PackageDownloader(configuration: configuration, trustedOwner: trustedOwner)
         let installer = PackageInstaller()
+        let pin = authorization.clientPin
 
         self.flow = HelperUpdateFlow(
             configuration: configuration,
@@ -31,15 +44,23 @@ public final class UpdaterHelperService: NSObject, NSXPCListenerDelegate, Update
             checkRelease: { version, completion in
                 checker.checkLatestRelease(currentVersion: version, completion: completion)
             },
+            fetch: { url, completion in
+                logger.log("скачиваю \(url)")
+                fetcher.fetch(url, completion: completion)
+            },
             download: { url, onProgress, completion in
                 logger.log("скачиваю \(url)")
                 downloader.download(from: url, onProgress: onProgress, completion: completion)
             },
             install: { path in
-                logger.log("пакет на месте, запускаю установку")
+                logger.log("пакет проверен, запускаю установку")
                 try installer.install(atPath: path)
                 logger.log("установка завершена")
-            }
+            },
+            // Закрепление обновляет и postinstall пакета; демон закрепляет сам при любом
+            // исходе установщика — на случай, если скрипты упали, а приложение уже заменено.
+            pinInstalledApp: { try pin.pinInstalledApp() },
+            log: { logger.error($0) }
         )
         super.init()
     }
@@ -70,10 +91,21 @@ public final class UpdaterHelperService: NSObject, NSXPCListenerDelegate, Update
         shouldAcceptNewConnection connection: NSXPCConnection
     ) -> Bool {
         let pid = connection.processIdentifier
-        guard authorization.isAuthorized(pid: pid) else {
-            let path = ClientAuthorization.executablePath(forPID: pid) ?? "<неизвестно>"
-            logger.error("соединение отклонено: pid=\(pid) path=\(path)")
+        switch authorization.decide() {
+        case .refused(let reason):
+            logger.error("соединение отклонено: pid=\(pid): \(reason)")
             return false
+
+        case .requirement(let requirement):
+            // Проверка по audit token соединения: клиент обязан быть кодом с закреплённым cdhash.
+            connection.setCodeSigningRequirement(requirement)
+
+        case .legacyPath:
+            guard authorization.isLegacyPathAuthorized(pid: pid) else {
+                let path = ClientAuthorization.executablePath(forPID: pid) ?? "<неизвестно>"
+                logger.error("соединение отклонено: pid=\(pid) path=\(path)")
+                return false
+            }
         }
 
         connection.exportedInterface = NSXPCInterface(with: UpdaterHelperProtocol.self)
@@ -111,7 +143,17 @@ public final class UpdaterHelperService: NSObject, NSXPCListenerDelegate, Update
     ///
     /// Удалять бандл работающего приложения безопасно: образы уже отображены
     /// в память, и процесс доживает до своего выхода.
-    public func uninstallHelper(reply: @escaping (String?) -> Void) {
+    ///
+    /// Только с подтверждением администратора: клиент уже спросил пароль и передал
+    /// `AuthorizationExternalForm`, демон лишь проверяет право без интерактива.
+    public func uninstallHelper(authorization form: Data, reply: @escaping (String?) -> Void) {
+        guard uninstallAuthorizer.isAuthorized(externalForm: form) else {
+            let text = "Удаление отклонено: нет подтверждения администратора"
+            logger.error(text)
+            reply(text)
+            return
+        }
+
         var failures: [String] = []
 
         let paths = [
@@ -140,6 +182,17 @@ public final class UpdaterHelperService: NSObject, NSXPCListenerDelegate, Update
             forget.standardError = Pipe()
             try? forget.run()
             forget.waitUntilExit()
+        }
+
+        // Право создал postinstall; из базы его убирает только root.
+        if getuid() == 0 {
+            let right = Process()
+            right.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+            right.arguments = ["authorizationdb", "remove", configuration.uninstallRightName]
+            right.standardOutput = Pipe()
+            right.standardError = Pipe()
+            try? right.run()
+            right.waitUntilExit()
         }
 
         logger.log(failures.isEmpty ? "самоудаление: файлы убраны" : "самоудаление с ошибками")

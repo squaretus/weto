@@ -28,6 +28,8 @@ struct Contract {
     envelope_keys: Vec<String>,
     app_keys: Vec<String>,
     settings_keys: Vec<String>,
+    ip_service_keys: Vec<String>,
+    ip_service_header_keys: Vec<String>,
     event_keys: Vec<String>,
     diagnostics_keys: Vec<String>,
     staleness_keys: Vec<String>,
@@ -204,6 +206,62 @@ fn envelope_matches_the_shared_contract() {
     );
 }
 
+/// Сервис адреса и его заголовок — тоже часть формата: macOS читает те же имена.
+/// Сервис без поля выгружается с `"jsonField": null`, а не без ключа.
+#[test]
+fn ip_services_match_the_shared_contract() {
+    use weto_core::ip_service::{IpService, IpServiceHeader};
+
+    let contract = contract();
+    let mut settings = Settings::default();
+    settings
+        .add_ip_service(IpService {
+            id: String::new(),
+            name: "plain".to_string(),
+            url: "https://api.example.com/ip".to_string(),
+            json_field: None,
+            headers: vec![
+                IpServiceHeader {
+                    name: "Accept".to_string(),
+                    value: Some("text/plain".to_string()),
+                    secret: false,
+                },
+                IpServiceHeader {
+                    name: "X-Key".to_string(),
+                    value: None,
+                    secret: true,
+                },
+            ],
+            enabled: true,
+            builtin: false,
+        })
+        .unwrap();
+    let text = JournalExport::build(
+        &settings,
+        Vec::new(),
+        Vec::new(),
+        false,
+        UNIX_EPOCH,
+        "Linux".to_string(),
+    )
+    .encoded()
+    .unwrap();
+    let object: Value = serde_json::from_str(&text).unwrap();
+    let services = &object["settings"]["ipServices"];
+
+    for service in services.as_array().unwrap() {
+        assert_eq!(keys(service), expected(&contract.ip_service_keys), "сервис");
+    }
+    assert_eq!(services[1]["jsonField"], Value::Null);
+    for header in services[1]["headers"].as_array().unwrap() {
+        assert_eq!(
+            keys(header),
+            expected(&contract.ip_service_header_keys),
+            "заголовок сервиса"
+        );
+    }
+}
+
 #[test]
 fn event_matches_the_shared_contract() {
     let contract = contract();
@@ -321,6 +379,92 @@ fn export_never_carries_the_token_or_its_header() {
         assert!(
             !text.contains(forbidden),
             "в выгрузке нашлось «{forbidden}» — файл отдают в переписку"
+        );
+    }
+}
+
+/// Имя заголовка сервиса адреса в выгрузке законно, а значения секретных заголовков
+/// и токен ipinfo — нет: файл отдают в переписку.
+#[test]
+fn export_never_carries_secret_header_values() {
+    use weto_core::ip_service::{IpService, IpServiceHeader, SECRET_MASK};
+
+    let contract = contract();
+    assert!(
+        !contract
+            .forbidden_substrings
+            .iter()
+            .any(|s| s.to_lowercase() == "authorization"),
+        "имя Authorization теперь законно в выгрузке"
+    );
+
+    let mut settings = Settings::default();
+    settings
+        .add_ip_service(IpService {
+            id: String::new(),
+            name: "private".to_string(),
+            url: "https://api.example.com/ip".to_string(),
+            json_field: None,
+            headers: vec![
+                IpServiceHeader {
+                    name: "Authorization".to_string(),
+                    value: None,
+                    secret: true,
+                },
+                IpServiceHeader {
+                    name: "Accept".to_string(),
+                    value: Some("text/plain".to_string()),
+                    secret: false,
+                },
+            ],
+            enabled: true,
+            builtin: false,
+        })
+        .unwrap();
+    // Секрет живёт в отдельном хранилище; даже окажись он в памяти настроек,
+    // выгрузка строится по признаку, а не по значению.
+    settings.ip_services[1].headers[0].value = Some("Bearer-секрет-123".to_string());
+
+    let text = JournalExport::build(
+        &settings,
+        Vec::new(),
+        Vec::new(),
+        true,
+        UNIX_EPOCH,
+        "Linux".to_string(),
+    )
+    .encoded()
+    .unwrap();
+
+    assert!(text.contains("Authorization"), "имя заголовка законно");
+    assert!(text.contains(SECRET_MASK));
+    assert!(!text.contains("секрет-123"));
+    for forbidden in &contract.forbidden_substrings {
+        assert!(
+            !text.contains(forbidden),
+            "в выгрузке нашлось «{forbidden}»"
+        );
+    }
+}
+
+/// Каждый повод проверки Linux — из списка контракта: Swift-раннер сверяет тот же список.
+#[test]
+fn every_check_trigger_is_named_in_the_contract() {
+    let contract = contract();
+    for trigger in [
+        CheckTrigger::Manual,
+        CheckTrigger::NetworkChange,
+        CheckTrigger::Schedule,
+        CheckTrigger::SettingsChange,
+        CheckTrigger::StartupRecovery,
+        CheckTrigger::AddressChanged,
+    ] {
+        let name = serde_json::to_value(trigger).unwrap();
+        assert!(
+            contract
+                .check_triggers
+                .contains(&name.as_str().unwrap().to_string()),
+            "повода {name} нет в контракте"
         );
     }
 }

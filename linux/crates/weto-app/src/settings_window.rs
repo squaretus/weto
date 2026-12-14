@@ -1,6 +1,6 @@
 //! Окно настроек — порт `SettingsWindow` с macOS.
 //!
-//! Состав и порядок карточек повторяют оригинал: «Цели», «Сеть и гео»,
+//! Состав и порядок карточек повторяют оригинал: «Цели», «Сеть и гео», «Сервисы адреса»,
 //! «Чёрный список», «Белый список», «Внешний вид», «Обслуживание», а под ними подвал со ссылкой,
 //! версией и проверкой обновлений. Вторая вкладка — журнал.
 //!
@@ -108,12 +108,13 @@ fn build(app: &gtk4::Application, state: Arc<AppState>) -> ApplicationWindow {
     window
 }
 
-/// Страница настроек: шесть карточек и подвал, всё под прокруткой.
+/// Страница настроек: семь карточек и подвал, всё под прокруткой.
 fn settings_page(window: &ApplicationWindow, state: Arc<AppState>) -> ScrolledWindow {
     let page = GtkBox::new(Orientation::Vertical, ui::SPACE3);
 
     page.append(&targets_card(window, state.clone()));
     page.append(&network_card(window, state.clone()));
+    page.append(&crate::ip_services_card::card(window, state.clone()));
     page.append(&geo_list_card(
         state.clone(),
         GeoListKind::Blocked,

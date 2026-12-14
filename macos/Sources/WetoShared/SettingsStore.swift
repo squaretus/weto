@@ -101,6 +101,9 @@ public final class SettingsStore {
         static let blockedIPRangeTexts = "blockedIPRangeTexts"
         static let allowedCountryCodes = "allowedCountryCodes"
         static let allowedIPRangeTexts = "allowedIPRangeTexts"
+        /// Список сервисов адреса — JSON-строкой. Значения секретных заголовков сюда
+        /// не попадают: они лежат в хранилище секретов (`Constants.ipServiceSecretsAccount`).
+        static let ipServices = "ipServices"
     }
 
     private static let tokenAccount = "token"
@@ -145,6 +148,8 @@ public final class SettingsStore {
         self._allowedCountryCodes = defaults.stringArray(forKey: Key.allowedCountryCodes) ?? []
         self._allowedIPRangeTexts = defaults.stringArray(forKey: Key.allowedIPRangeTexts) ?? []
         self._ipinfoToken = secrets.read(account: Self.tokenAccount) ?? ""
+        self._ipServices = Self.loadIPServices(from: defaults)
+        self._ipServiceSecrets = Self.loadIPServiceSecrets(from: secrets)
         self.tokenBox.value = _ipinfoToken.isEmpty ? nil : _ipinfoToken
     }
 
@@ -318,6 +323,120 @@ public final class SettingsStore {
         return .success(())
     }
 
+    // MARK: - Сервисы адреса
+
+    /// Правка списка — не `GuardConfigurationChange`: цели она не трогает и вердикт не
+    /// обесценивает (как правка потолка паузы), следующая проверка адреса пойдёт по новому
+    /// списку сама. Инварианты списка проверяются здесь, на входе.
+    private var _ipServices: IPServiceList
+    public var ipServices: [IPService] { _ipServices.services }
+    public var activeIPServices: [IPService] { _ipServices.active }
+
+    /// Значения секретных заголовков держатся в памяти: проверка адреса идёт раз в 5 с,
+    /// и ходить за ними в связку ключей каждый раз незачем.
+    @ObservationIgnored private var _ipServiceSecrets: IPServiceSecrets
+
+    public func ipService(named name: String) -> IPService? { _ipServices.service(named: name) }
+
+    /// Запрос к сервису: заголовки собраны, секретные — из защищённого хранилища.
+    public func ipServiceRequest(for service: IPService) -> IPServiceRequest {
+        var headers: [String: String] = [:]
+        for header in service.headers {
+            let value = header.secret ? _ipServiceSecrets[service.id]?[header.name] : header.value
+            if let value { headers[header.name] = value }
+        }
+        return IPServiceRequest(service: service, headers: headers)
+    }
+
+    public var activeIPServiceRequests: [IPServiceRequest] {
+        activeIPServices.map(ipServiceRequest(for:))
+    }
+
+    /// Добавляет сервис. `secretValues` — значения его секретных заголовков по именам:
+    /// они уходят только в защищённое хранилище, и если оно их не приняло, сервис
+    /// не добавляется — иначе он ходил бы без ключа и получал отказ.
+    @discardableResult
+    public func addIPService(
+        _ service: IPService, secretValues: [String: String] = [:]
+    ) -> Result<Void, IPServiceListError> {
+        var list = _ipServices
+        if case .failure(let error) = list.add(service) { return .failure(error) }
+
+        var secretsRecord = _ipServiceSecrets
+        let stored = secretValues.filter { name, _ in
+            service.headers.contains { $0.secret && $0.name == name }
+        }
+        if !stored.isEmpty { secretsRecord[service.id] = stored }
+        if case .failure(let error) = writeIPServiceSecrets(secretsRecord) { return .failure(error) }
+
+        _ipServices = list
+        persistIPServices()
+        return .success(())
+    }
+
+    @discardableResult
+    public func setIPServiceEnabled(_ id: String, _ enabled: Bool) -> Result<Void, IPServiceListError> {
+        var list = _ipServices
+        if case .failure(let error) = list.setEnabled(enabled, id: id) { return .failure(error) }
+        _ipServices = list
+        persistIPServices()
+        return .success(())
+    }
+
+    @discardableResult
+    public func removeIPService(_ id: String) -> Result<Void, IPServiceListError> {
+        var list = _ipServices
+        if case .failure(let error) = list.remove(id: id) { return .failure(error) }
+
+        var secretsRecord = _ipServiceSecrets
+        if secretsRecord.removeValue(forKey: id) != nil,
+           case .failure(let error) = writeIPServiceSecrets(secretsRecord) {
+            return .failure(error)
+        }
+        _ipServices = list
+        persistIPServices()
+        return .success(())
+    }
+
+    private func writeIPServiceSecrets(_ record: IPServiceSecrets) -> Result<Void, IPServiceListError> {
+        guard record != _ipServiceSecrets else { return .success(()) }
+        // Испорченная запись читается как пустая, и писать поверх неё нельзя: из неё ушли бы
+        // значения, которых охрана не видит, но которые пользователь мог бы восстановить.
+        if let stored = secrets.read(account: Constants.ipServiceSecretsAccount),
+           (try? JSONDecoder().decode(IPServiceSecrets.self, from: Data(stored.utf8))) == nil {
+            return .failure(.secretsNotSaved("запись секретных заголовков испорчена и не перезаписана"))
+        }
+        let text: String?
+        if record.isEmpty {
+            text = nil
+        } else if let data = try? JSONEncoder().encode(record) {
+            text = String(decoding: data, as: UTF8.self)
+        } else {
+            return .failure(.secretsNotSaved("не удалось собрать запись"))
+        }
+        if case .failure(let error) = secrets.write(text, account: Constants.ipServiceSecretsAccount) {
+            return .failure(.secretsNotSaved(error.displayText))
+        }
+        _ipServiceSecrets = record
+        return .success(())
+    }
+
+    private func persistIPServices() {
+        let data = try? JSONEncoder().encode(_ipServices.services)
+        persist(data.map { String(decoding: $0, as: UTF8.self) }, forKey: Key.ipServices)
+    }
+
+    private static func loadIPServices(from defaults: UserDefaults) -> IPServiceList {
+        let stored = defaults.string(forKey: Key.ipServices)
+            .flatMap { try? JSONDecoder().decode([IPService].self, from: Data($0.utf8)) }
+        return IPServiceList(stored: stored)
+    }
+
+    private static func loadIPServiceSecrets(from secrets: SecretStoring) -> IPServiceSecrets {
+        secrets.read(account: Constants.ipServiceSecretsAccount)
+            .flatMap { try? JSONDecoder().decode(IPServiceSecrets.self, from: Data($0.utf8)) } ?? [:]
+    }
+
     /// Разбор строки живёт в store, а не во View: раньше мусорная запись молча
     /// попадала в настройки и висела там с пометкой «не разобран».
     ///
@@ -476,6 +595,13 @@ public final class SettingsStore {
             tokenBox.value = token.isEmpty ? nil : token
             emit(.ipinfoToken)
         }
+
+        // Список сервисов и их секреты правит та же вторая копия, но охране они
+        // не событие: следующая проверка адреса возьмёт их уже новыми, ревизию это не поднимает.
+        let services = Self.loadIPServices(from: defaults)
+        if services != _ipServices { _ipServices = services }
+        let record = Self.loadIPServiceSecrets(from: secrets)
+        if record != _ipServiceSecrets { _ipServiceSecrets = record }
 
         return changed
     }

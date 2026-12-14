@@ -1,8 +1,10 @@
 # Release
 
 Cutting a weto version: a macOS PKG, two Linux app tarballs, two Windows installers, three
-terminal-version archives, `SHA256SUMS` and `install.sh`, published as one GitHub Release that
-feeds auto-update of the apps on all three platforms and of the terminal version.
+terminal-version archives, `SHA256SUMS`, its signature `SHA256SUMS.sig` and `install.sh`, published
+as one GitHub Release that feeds auto-update of the apps on all three platforms and of the terminal
+version. **A release that is not signed is not published and is not installed anywhere** — see
+"Release signature" below.
 
 ## Steps
 
@@ -14,8 +16,8 @@ feeds auto-update of the apps on all three platforms and of the terminal version
 
 2. **PKG locally.** `macos/scripts/build.sh <X.Y.Z>` → `macos/.build/release_build/Weto-<X.Y.Z>.pkg`.
    Builds `WetoMenuBar` + `WetoHelper` in release, stages `_pkg-root`
-   (`Applications/Weto.app`, `Library/PrivilegedHelperTools/com.weto.helper`,
-   `Library/LaunchDaemons/com.weto.helper.plist`), runs the safety net below,
+   (`Applications/Weto.app`, `Library/PrivilegedHelperTools/com.weto.helper`; the helper's
+   LaunchDaemon plist is *not* in the payload — `postinstall` writes it), runs the safety net below,
    then `pkgbuild` → `productbuild`. Intermediates are deleted on success; only the
    `.pkg` remains.
 
@@ -45,14 +47,17 @@ feeds auto-update of the apps on all three platforms and of the terminal version
      (`installer-contract.ps1`, 15 min cap); uploads `release_build/*-windows-setup.exe`;
    - `publish` (`needs: [version, macos, linux, windows]`): sparse checkout of
      `shared/cli/install.sh`, copies every `*.pkg`, `*.tar.zst`, `*.tar.gz`, `*-windows-setup.exe` **flat** into
-     `release/`, adds `install.sh`, writes `SHA256SUMS` over all of them (`sha256sum -- *`), and publishes `release/*` via `softprops/action-gh-release@v2`
-     (`generate_release_notes: true`, name `weto <VERSION>`).
+     `release/`, adds `install.sh`, writes `SHA256SUMS` over all of them (`sha256sum -- *`), step
+     `Sign checksums` signs it into `SHA256SUMS.sig` (see below), and publishes `release/*` via
+     `softprops/action-gh-release@v2` (`generate_release_notes: true`, name `weto <VERSION>`).
+     The sparse checkout of this job takes `shared/cli/install.sh` and
+     `shared/release/signing-public-key.txt`.
 
 6. **Verify.** `GET /repos/squaretus/weto/releases/latest` returns the new `tag_name` and the
    assets: `Weto-<v>.pkg`, `weto-<v>-{x86_64,aarch64}-linux.tar.zst`,
    `weto-<v>-{x86_64,aarch64}-windows-setup.exe`,
    `weto-cli-<v>-linux-{x86_64,aarch64}.tar.gz`, `weto-cli-<v>-macos-arm64.tar.gz`,
-   `SHA256SUMS`, `install.sh`. Then on a server:
+   `SHA256SUMS`, `SHA256SUMS.sig` (64 bytes), `install.sh`. Then on a server:
    `curl -fsSL https://github.com/squaretus/weto/releases/latest/download/install.sh | sudo bash`
    and `weto version`.
 
@@ -68,16 +73,22 @@ run on every PR now (`pr-checks.yml` → "Packaging contracts"), not only when y
   `Contents/Resources` and `Bundle.module` is deliberately not used.
 
 - **ad-hoc signing failed** → `✗ ad-hoc подпись Weto.app не удалась`.
-  Signing is `codesign --force --sign - --deep`; a failure is never swallowed, because the
-  output would be a broken bundle. Usual cause: something in the bundle root that `codesign`
-  refuses to seal ("unsealed contents present in the bundle root").
+  Signing is `codesign --force --sign - --deep --options runtime`; a failure is never swallowed,
+  because the output would be a broken bundle. Usual cause: something in the bundle root that
+  `codesign` refuses to seal ("unsealed contents present in the bundle root").
   `make-app.sh` fails the same way.
+
+- **signed without hardened runtime** → `✗ Weto.app подписан без hardened runtime …`.
+  `build.sh` reads `codesign -dv --verbose=4` and requires `runtime` in `flags`. The helper
+  trusts the app by its cdhash only; without the runtime flag `DYLD_INSERT_LIBRARIES` injects
+  code into the "allowed" binary and the check is walked around.
 
 - **`macos/scripts/tests/launch-agent-contract.sh "$ROOT"`** runs against the payload root before
   `pkgbuild`. It fails when: the payload contains a system agent
   `/Library/LaunchAgents/com.weto.app.plist` (or any non-empty `Library/LaunchAgents`);
   `Applications/Weto.app/Contents/MacOS/WetoMenuBar` is missing or non-executable;
-  the update daemon or its LaunchDaemon plist is missing from the payload;
+  the update daemon is missing from the payload, or the payload carries a LaunchDaemon plist
+  (`postinstall` must write it, so that the file is not recreated on every update);
   `postinstall`/`preinstall`/`macos/Resources/uninstall-weto.sh` stopped agreeing on the agent path,
   `bootout`, `NFSHomeDirectory`, `launchctl asuser`, `bootstrap`, the system-domain daemon
   load/unload, or the "no GUI session" hard failure; `NSSupportsAutomaticTermination` /
@@ -144,8 +155,10 @@ at the bridge build (and `-p:Version` for the .exe); nothing tracked is edited.
   /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS` and quits; the installer waits for the
   instance mutex and starts the new version. The `AppId` in `weto.iss` must never change, or an
   update installs a second copy next to the first.
-- No signature: neither `setup.exe` nor `Weto.exe` is signed. Download protection is the same
-  https + GitHub host list as on Linux.
+- No Authenticode: neither `setup.exe` nor `Weto.exe` is signed by a certificate. Download
+  protection is the https + GitHub host list and the release signature (`SHA256SUMS.sig`) with the
+  asset name built from the version: the signature is checked before the download and the sum
+  before the installer is started.
 - **Not verified on a real Windows desktop.** CI screenshots (`windows-screens-*` on PRs) and the
   installer contract are the only evidence; see `runbooks/tests.md`, 4d.
 
@@ -161,9 +174,11 @@ at the bridge build (and `-p:Version` for the .exe); nothing tracked is edited.
 - **macOS archive** is built with `COPYFILE_DISABLE=1 --no-mac-metadata --no-xattrs` and
   `make-cli.sh` checks `tar -tzf` lists only `weto`; it also refuses a non-arm64 binary.
   Without a version (`dev`) no archive is built.
-- **`SHA256SUMS`** is the trust anchor *and* the index: `install.sh` finds the archive name in it
-  (`releases/latest/download/` does not know the version), `weto update` takes the sum for its
-  asset from it. A release without `SHA256SUMS` or without the platform's archive installs nothing.
+- **`SHA256SUMS`** is the index, and its signature `SHA256SUMS.sig` is the trust anchor:
+  `install.sh` finds the archive name in it (`releases/latest/download/` does not know the
+  version; it does not check the signature — it is itself downloaded from the release), `weto
+  update` takes the sum for its asset from it only after the signature checked out. A release
+  without `SHA256SUMS`, `SHA256SUMS.sig` or without the platform's archive installs nothing.
 - **`install.sh` is published per release**, so `latest/download/install.sh` is always the script
   of the same release as the binaries. Its contract (`shared/cli/tests/install-contract.sh`, fake
   release over `file://`) runs in the Linux jobs of `pr-checks.yml` and `release.yml`; on macOS
@@ -180,33 +195,44 @@ at the bridge build (and `-p:Version` for the .exe); nothing tracked is edited.
 
 `UpdateController` polls `https://api.github.com/repos/squaretus/weto/releases/latest`
 every `UpdateFeedConfiguration.checkInterval` = 3600 s (1 h), and once at launch. `ReleaseParser.parse` strips a leading
-`v` from `tag_name`, compares with `SemanticVersion`, and picks
-`assets.first { name.hasSuffix(".pkg") }` as `downloadURL` — falling back to `""`.
+`v` from `tag_name`, compares with `SemanticVersion`, and takes as `downloadURL` the asset whose
+name is **exactly** `Weto-<version>.pkg` (`UpdateFeedConfiguration.assetNameTemplate`, built from
+the tag's version, not matched by suffix), plus `SHA256SUMS` and `SHA256SUMS.sig` as
+`checksumsURL` / `signatureURL` — each falling back to `""`.
 
 Installation goes through the root daemon, and `UpdaterHelperProtocol.performUpdate` takes **no arguments**:
 the daemon re-fetches the release itself, re-checks `isNewer`, re-reads the installed version
 from `/Applications/Weto.app/Contents/Info.plist` (unreadable → the install is refused, not
-attempted), and passes the asset URL through `ReleasePackageURL.isTrusted` — https only, host in
-`github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com`,
-path ending in `.pkg`.
+attempted), and passes each asset URL through `ReleasePackageURL.isTrusted` — https only, the
+*first* address must be `github.com/<owner>/<repo>/releases/download/…` of this repository
+(`..` segments refused); `github.com` / `objects.githubusercontent.com` /
+`release-assets.githubusercontent.com` are accepted only as redirect targets. Then, before
+`installer`: signature over `SHA256SUMS` → the sum for the exact asset name → download → sum of
+the downloaded file; a mismatch deletes the file.
 
-A release without a `.pkg` asset (or with the package hosted elsewhere) yields
+A release without the named `.pkg` asset (or with the package hosted elsewhere) yields
 `downloadURL == ""`. The app does **not** ask the daemon in that case: `UpdateController.install`
 shows "В релизе нет пакета — откройте страницу релиза" and opens the release page, so the
 button never promises a one-click install it cannot deliver. (If the daemon were reached anyway
-it would answer "В релизе нет файла .pkg".)
+it would answer "В релизе нет файла .pkg".) A release with the package but without `SHA256SUMS`
+or `SHA256SUMS.sig` reaches the daemon and ends in «Обновление не прошло проверку подписи:
+релиз не подписан» — the failure phase in the update window.
 
 Practical consequences for a release:
-- The asset name must end in `.pkg`; `Weto-<X.Y.Z>.pkg` from `build.sh` satisfies this.
-- Exactly one `.pkg` per release — `first` wins, order is not guaranteed. The other assets
-  (`.tar.zst`, `.tar.gz`, `SHA256SUMS`, `install.sh`) never end in `.pkg`.
+- The asset name must be `Weto-<X.Y.Z>.pkg` for tag `vX.Y.Z`, exactly what `build.sh` produces;
+  a renamed or old asset in a new release is not an update.
+- Exactly one such `.pkg` per release. The other assets (`.tar.zst`, `.tar.gz`, `SHA256SUMS`,
+  `SHA256SUMS.sig`, `install.sh`) never match it.
 - The tag must be `vX.Y.Z` (or plain `X.Y.Z`); anything else makes
   `ReleaseParser` return `invalidVersion` and updates stop for every installed copy.
 - Don't publish as draft/pre-release: `releases/latest` skips those. <!-- generated, verify -->
-- The daemon downloads to `/var/db/weto/updates` (dir 0700, file 0600) and installs with
-  `/usr/sbin/installer -pkg`. `preinstall` does `bootout system/com.weto.helper` and
-  `killall WetoMenuBar`, which kills the very process doing the install — the progress window
-  usually dies with it. That is expected, not a failed update. The app's launch agent has
+- The daemon downloads to `/var/db/weto/updates` (dir 0700, file `update.pkg` 0600; the directory
+  and its parent are `lstat`-checked: not a link, owner root) and installs with
+  `/usr/sbin/installer -pkg`. `preinstall` does **not** unload the daemon any more (`installer`
+  is its child); it does `killall WetoMenuBar`, which kills the app and the progress window with
+  it. That is expected, not a failed update. `postinstall` restarts the daemon at the very end
+  (and a `trap … EXIT` bootstraps it if the script failed earlier), the plist has
+  `AbandonProcessGroup` so the install survives that restart, and the app's launch agent has
   `KeepAlive`, so launchd starts the new version right after.
 - The download progress *is* visible: the daemon keeps phase and fraction in memory and the app
   polls `installState` every 0.4 s while the install is in flight, rendering it in the update
@@ -222,11 +248,50 @@ trade-off (README, "Установка"). Consequences to keep in mind and to ke
 - Gatekeeper blocks the downloaded `.pkg` on first open. The user must go to
   System Settings → Privacy & Security → Security and press "Открыть все равно"
   ("Open Anyway"), then authenticate.
-- The daemon authorizes its XPC client **by executable path**, not by team id: with no
-  Developer ID there is nothing for `SecCodeCheckValidity` to match. This does not protect
-  against root; the limit is accepted knowingly.
+- The daemon authorizes its XPC client **by the pinned cdhash** of the installed app
+  (`/var/db/weto/client-cdhash`, written by `postinstall` and by the daemon after its own install),
+  via `setCodeSigningRequirement` — not by path and not by team id: with no Developer ID there is
+  nothing to match a team against. This does not protect against root; the limit is accepted
+  knowingly. See [decisions/release-signing-without-team-id](../decisions/release-signing-without-team-id.md).
 - Do not add signing identities to `build.sh` ad hoc — changing this is an architecture
   decision, not a build tweak.
+
+## Release signature
+
+Every update path of every platform requires `SHA256SUMS.sig`: Ed25519 over the exact bytes of
+`SHA256SUMS`.
+
+- **Key.** The private key is the GitHub Actions secret `WETO_RELEASE_SIGNING_KEY` (PEM Ed25519,
+  PKCS8); the owner keeps their own copy. The public half is
+  `shared/release/signing-public-key.txt` (base64 of the raw 32 bytes) and a constant in
+  `WetoUpdate.swift` (`releaseSigningPublicKey`), `weto-update/src/signature.rs`
+  (`RELEASE_PUBLIC_KEY`); tests keep every copy equal to the file. A new key means a code change
+  in all of them.
+- **CI.** Step `Sign checksums` of the `publish` job: `openssl pkeyutl -sign -rawin` with the key
+  in a 0600 temp file, then immediately verifies with the public key from the checked-out
+  repository (and requires 64 bytes). **No secret, or a failed verification — the job fails and
+  the release is not published.** Check `Settings → Secrets → Actions` before tagging. The key is
+  never printed and the temp file is removed.
+- **First release with verification** is installed by the old mechanism: installed copies that
+  predate this feature do not check signatures (macOS helper, Linux app, Windows, `weto update`),
+  so they update from it as they always did; only after that do they check. On macOS that first
+  `.pkg` also writes the cdhash pin and registers `com.weto.helper.uninstall` through its new
+  `postinstall`; until a package with that `postinstall` has run there is no pin file, and the
+  release helper accepts no connection without it. Test the transition on a machine with the
+  previous release installed (not yet done).
+- **Verifying a release by hand.** Download `SHA256SUMS` and `SHA256SUMS.sig`, build the DER
+  public key as in the workflow (12-byte Ed25519 SubjectPublicKeyInfo prefix plus the 32 key
+  bytes), then `openssl pkeyutl -verify -pubin -inkey public.der -keyform DER -rawin -in SHA256SUMS
+  -sigfile SHA256SUMS.sig`, then `sha256sum -c` against the downloaded assets.
+- **Manual check of the macOS helper** (cannot be run in CI — it needs a real PKG install and an
+  administrator password): install the `.pkg` for real; then
+  `sudo ls -l /var/db/weto/client-cdhash` (root, `-rw-------`) and compare its content with
+  `codesign -d --verbose=4 /Applications/Weto.app 2>&1 | grep CDHash`;
+  `codesign -dv --verbose=4 /Applications/Weto.app 2>&1 | grep flags` must show `runtime`;
+  `sudo launchctl print system/com.weto.helper` is loaded and `/Library/Logs/weto-helper.log`
+  exists; update from the previous version through the app and watch the log (signature checked,
+  pin rewritten); «Удалить Weto…» must ask for the administrator password and, on cancel, leave
+  the app and the daemon in place. Not yet run on this branch.
 
 ## Common issues
 
@@ -250,8 +315,9 @@ trade-off (README, "Установка"). Consequences to keep in mind and to ke
 - CI: GitHub Actions → workflows `Release` (tags `v*`) and `PR Checks` (`master` PRs/pushes).
 - Local build output: `macos/.build/release_build/` (`Weto-<version>.pkg`, `cli/weto-cli-<v>-macos-arm64.tar.gz`),
   `macos/.build/app/Weto.app`, `macos/.build/cli/weto`; Linux `linux/target/release_build/` (`cli/` for the CLI).
-- Update daemon: `HelperLogger` (`macos/Packages/UpdateKit/Sources/UpdateKitHelper/HelperLogger.swift`);
-  working directory `/var/db/weto`. The install phase and the last failure are additionally
+- Update daemon: `HelperLogger` (`macos/Packages/UpdateKit/Sources/UpdateKitHelper/HelperLogger.swift`):
+  unified log plus the file `/Library/Logs/weto-helper.log` (rotated at 1 MB, one previous file
+  `.1`); working directory `/var/db/weto`. The install phase and the last failure are additionally
   readable from the app itself (update window → progress or error text, via `installState`)
   while the daemon lives.
 - In-app journal: popup / Settings → Journal card (ring buffer of 10 entries in

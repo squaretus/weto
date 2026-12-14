@@ -159,19 +159,153 @@ pub fn caption(text: &str) -> Label {
 pub fn data_row(key: &str, text: Option<&str>) -> GtkBox {
     let row = GtkBox::new(Orientation::Horizontal, SPACE2);
 
-    let key_label = Label::new(Some(&format!("{key}:")));
-    key_label.add_css_class("weto-data-key");
-    key_label.set_halign(Align::Start);
-    key_label.set_selectable(true);
+    // Пустой ключ — продолжение предыдущей строки (адреса при расхождении
+    // сервисов): без ключа и без двоеточия.
+    if !key.is_empty() {
+        let key_label = Label::new(Some(&format!("{key}:")));
+        key_label.add_css_class("weto-data-key");
+        key_label.set_halign(Align::Start);
+        key_label.set_selectable(true);
+        row.append(&key_label);
+    }
 
     let value_label = Label::new(Some(text.unwrap_or("—")));
     value_label.add_css_class("weto-data-value");
     value_label.set_halign(Align::Start);
     value_label.set_selectable(true);
-
-    row.append(&key_label);
     row.append(&value_label);
     row
+}
+
+/// Значение шрифтом данных цветом `amber` — «нет ответа» у сервиса адреса:
+/// не отказ и не успех, а то, на что стоит взглянуть.
+pub fn warn_data_value(text: &str) -> Label {
+    let label = data_value(text);
+    label.add_css_class("warn");
+    label
+}
+
+/// Вывод проверки: цвет несёт тон, но не один — рядом всегда текст.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteTone {
+    Ok,
+    Warn,
+    Bad,
+}
+
+/// Строка вывода под ответом сервиса: размер капшена, вес подписи, цвет по тону.
+pub fn note(text: &str, tone: NoteTone) -> Label {
+    let label = Label::new(Some(text));
+    label.add_css_class("weto-note");
+    label.add_css_class(match tone {
+        NoteTone::Ok => "ok",
+        NoteTone::Warn => "warn",
+        NoteTone::Bad => "bad",
+    });
+    label.set_halign(Align::Start);
+    label.set_hexpand(true);
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    label.set_selectable(true);
+    label
+}
+
+/// Сырой ответ сервиса: моноширинный блок на подложке `sunk`, не выше ~120 px,
+/// дальше прокрутка. Найденный адрес выделен: фон `violet` с прозрачностью, цвет `ink`.
+///
+/// Выделение — разметка Pango, а у неё цветов из CSS нет. Берём их у двух невидимых
+/// зондов внутри блока (`weto-response-ink`, `weto-response-mark`), чтобы значения
+/// остались в таблице стилей, а не в коде. Разметка ставится, когда блок получил
+/// стили, — то есть при показе, и тема, выбранная к этому моменту, и есть тема
+/// выделения.
+pub fn response_block(body: &str, highlight: Option<&str>) -> gtk4::ScrolledWindow {
+    let text = Label::new(Some(body));
+    text.add_css_class("weto-response-text");
+    text.set_halign(Align::Fill);
+    text.set_hexpand(true);
+    text.set_xalign(0.0);
+    text.set_yalign(0.0);
+    text.set_wrap(true);
+    text.set_wrap_mode(gtk4::pango::WrapMode::Char);
+    text.set_selectable(true);
+
+    let content = GtkBox::new(Orientation::Vertical, 0);
+    content.append(&text);
+
+    if let Some(address) = highlight.filter(|address| !address.is_empty() && body.contains(address))
+    {
+        let ink = color_probe("weto-response-ink");
+        let mark = color_probe("weto-response-mark");
+        content.append(&ink);
+        content.append(&mark);
+
+        let body = body.to_string();
+        let address = address.to_string();
+        text.connect_realize(move |text| {
+            text.set_markup(&response_markup(
+                &body,
+                &address,
+                &hex_of(&ink.color()),
+                &hex_of(&mark.color()),
+                alpha_percent(&mark.color()),
+            ));
+        });
+    }
+
+    let block = gtk4::ScrolledWindow::new();
+    block.add_css_class("weto-response");
+    block.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    block.set_max_content_height(RESPONSE_MAX_HEIGHT);
+    block.set_propagate_natural_height(true);
+    block.set_child(Some(&content));
+    block
+}
+
+/// Высота, выше которой блок ответа прокручивается.
+const RESPONSE_MAX_HEIGHT: i32 = 120;
+
+/// Невидимая метка, у которой спрашивают только цвет из CSS.
+fn color_probe(class: &str) -> Label {
+    let probe = Label::new(None);
+    probe.add_css_class(class);
+    probe.set_visible(false);
+    probe
+}
+
+fn hex_of(color: &gtk4::gdk::RGBA) -> String {
+    let channel = |value: f32| (value * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        channel(color.red()),
+        channel(color.green()),
+        channel(color.blue())
+    )
+}
+
+fn alpha_percent(color: &gtk4::gdk::RGBA) -> u32 {
+    ((color.alpha() * 100.0).round() as u32).clamp(1, 100)
+}
+
+/// Разметка тела ответа с выделенным первым вхождением адреса. Экранирует всё,
+/// кроме собственных тегов: тело приходит с чужого сервера.
+pub fn response_markup(
+    body: &str,
+    address: &str,
+    ink: &str,
+    mark: &str,
+    mark_alpha: u32,
+) -> String {
+    let escape = |text: &str| gtk4::glib::markup_escape_text(text).to_string();
+    match body.find(address) {
+        Some(start) => format!(
+            "{}<span foreground=\"{ink}\" background=\"{mark}\" background_alpha=\"{mark_alpha}%\">{}</span>{}",
+            escape(&body[..start]),
+            escape(address),
+            escape(&body[start + address.len()..]),
+        ),
+        None => escape(body),
+    }
 }
 
 /// Пилюля любого вида. Высота приходит из CSS, а вертикальное выравнивание —
@@ -265,6 +399,36 @@ pub fn dropdown() -> DropDown {
 pub fn icon_button(icon_name: &str) -> Button {
     let button = Button::from_icon_name(icon_name);
     button.add_css_class("weto-icon-button");
+    button
+}
+
+/// Иконка-переключатель: тот же вид, что у `icon_button`, а включённая — цветом
+/// `violet`. Замок секретного заголовка.
+pub fn icon_toggle(icon_name: &str) -> ToggleButton {
+    let button = ToggleButton::new();
+    button.set_icon_name(icon_name);
+    button.add_css_class("weto-icon-button");
+    button.set_valign(Align::Center);
+    button
+}
+
+/// Пустое место ровно там, где стоит `icon_button`: у строки без действия
+/// остальные контролы встают на те же вертикали, что и у строк с ним.
+pub fn icon_button_gap() -> GtkBox {
+    let probe = icon_button("user-trash-symbolic");
+    let (width, _, _, _) = probe.measure(Orientation::Horizontal, -1);
+    let gap = GtkBox::new(Orientation::Horizontal, 0);
+    gap.set_size_request(width, -1);
+    gap
+}
+
+/// Действие-ссылка внутри карточки («Добавить заголовок»): цвет `violet`, без
+/// фона и рамки. Не `weto-link` из подвала: тот блёклый и мелкий, а это действие.
+pub fn text_link_button(text: &str) -> Button {
+    let button = Button::with_label(text);
+    button.add_css_class("weto-text-link");
+    button.set_halign(Align::Start);
+    button.set_valign(Align::Center);
     button
 }
 

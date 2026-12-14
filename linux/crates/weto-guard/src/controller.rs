@@ -48,6 +48,10 @@ use weto_core::check::{CheckEvent, CheckOutcome, CheckTrigger};
 use weto_core::diagnostics::{GeoReadingPatch, KillContext, KillDiagnostics, VerdictStaleness};
 use weto_core::geo::{GeoOutcome, GeoProbeReport, GeoReading};
 use weto_core::guard_machine::{GuardAction, GuardEffect, GuardInput, GuardMachine, GuardPhase};
+use weto_core::ip_service::{
+    ipinfo_disagreement, AddressCheck, AddressFailure, AddressOutcome, IpService, ServiceAnswer,
+    SERVICES_SILENT_TEXT,
+};
 use weto_core::network::{tunnel_status, NetworkSnapshot, OutgoingRoute};
 use weto_core::network::{VpnAppStatus, VpnTunnelStatus};
 use weto_core::pause_plan::{self, PausedProcess, RecoveredProcess};
@@ -57,6 +61,7 @@ use weto_core::process::{MatchBasis, MatchedProcess, RunningTarget, TargetRule};
 use weto_core::terminal_return::{TerminalReturnState, TerminalReturnTracker};
 use weto_sys::background::{BackgroundDispatching, ThreadDispatcher};
 use weto_sys::geo_probe::GeoProbing;
+use weto_sys::ip_check::IpChecking;
 use weto_sys::network_snapshot::NetworkSnapshotReading;
 use weto_sys::process_signaler::SignalResult;
 use weto_sys::secret_store::SecretStoring;
@@ -76,11 +81,75 @@ use crate::rules::RuleCache;
 /// несколько запросов. У подтверждающего сервиса лимит 60 запросов в минуту.
 const COALESCE_WINDOW: Duration = Duration::from_millis(300);
 
-/// Расписание обращений к гео-сервисам. Отдельно от штатного тика: опрос системы
+/// Расписание обращений к сервисам адреса. Отдельно от штатного тика: опрос системы
 /// бесплатный и частый, запрос к чужим сервисам платный и редкий. Нужен потому, что
-/// страна выхода меняется и на неизменном пути — например, когда пользователь
+/// выход меняется и на неизменном пути — например, когда пользователь
 /// переключает сервер внутри своего клиента, — и отпечаток об этом не скажет.
+/// Раз в пять секунд спрашиваются только сервисы адреса; ipinfo со страной — когда
+/// адрес новый или чтение неполное.
 const GEO_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Проверка адреса, которой некому выполнить: платформа без своего адаптера
+/// (`with_ip_checker`). Все сервисы «молчат», и каждая проверка кончается
+/// «недостаточно» — полной пробой, то есть прежним поведением охраны.
+pub struct UnavailableIpChecker;
+
+impl IpChecking for UnavailableIpChecker {
+    fn check(&self, services: &[IpService]) -> AddressCheck {
+        AddressCheck {
+            answers: services
+                .iter()
+                .map(|service| ServiceAnswer {
+                    name: service.name.clone(),
+                    result: Err(AddressFailure::Network(
+                        "проверка адреса не подключена".to_string(),
+                    )),
+                })
+                .collect(),
+            traces: Vec::new(),
+            checked_at: SystemTime::now(),
+        }
+    }
+
+    fn fetch(
+        &self,
+        _service: &IpService,
+        _secrets: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> weto_core::ip_service::ServiceReply {
+        weto_core::ip_service::ServiceReply {
+            status: None,
+            milliseconds: 0,
+            body: None,
+            failure: Some("проверка адреса не подключена".to_string()),
+        }
+    }
+}
+
+/// Что делать после проверки адреса.
+enum AddressStep {
+    /// Проверка всё решила сама.
+    Done,
+    /// Нужна страна: полная проба. `insufficient` — сервисы адреса согласия не дали,
+    /// и ipinfo, назвавший прежний адрес, означает «Помехи».
+    FullProbe {
+        trigger: CheckTrigger,
+        insufficient: bool,
+    },
+}
+
+/// Одна попытка проверки: повод, отпечаток выхода и длительность запроса.
+struct Attempt<'a> {
+    trigger: CheckTrigger,
+    fingerprint: &'a str,
+    milliseconds: u64,
+}
+
+/// Проверка адреса, за которой пошла полная проба: её трассы едут в запись пробы,
+/// а `insufficient` — сервисы адреса согласия не дали.
+struct AfterAddressCheck<'a> {
+    check: &'a AddressCheck,
+    insufficient: bool,
+}
 
 /// Сколько раз цели, ответившей стопом на собственный SIGCONT, досылается сигнал.
 /// Дальше это не попытка возобновления, а `suspended (tty input)` в терминале
@@ -227,6 +296,10 @@ pub struct GuardSnapshot {
     /// `weto_core::presentation`.
     pub phase: GuardPhase,
     pub report: Option<GeoProbeReport>,
+    /// Последняя проверка адреса: кто что назвал и когда. Строки попапа
+    /// (`presentation::address_status_lines`) читают отсюда адрес и время,
+    /// а страну — из `report`.
+    pub address_check: Option<AddressCheck>,
     pub running: Vec<RunningTarget>,
     /// Цели, стоящие прямо сейчас: пилюли с отсчётом рисует порт интерфейса.
     pub paused: Vec<PausedProcess>,
@@ -308,6 +381,10 @@ struct Inner {
     last_probe_finished: Option<Instant>,
     last_report: Option<GeoProbeReport>,
     last_reading: Option<GeoReading>,
+    /// Последнее решение принято проверкой адреса (расхождение, тот же адрес, новый
+    /// адрес), а не ответом ipinfo: журнал называет тогда его источником чтение,
+    /// установленное раньше, и время проверки адреса, а не давней пробы.
+    decided_by_address: bool,
     last_network: NetworkSnapshot,
     pause: PauseBook,
     /// История возврата целей в терминал: попытка, кнопка, подсказка.
@@ -373,6 +450,9 @@ impl Drop for InFlight<'_> {
 
 struct Established {
     reading: GeoReading,
+    /// Отчёт полной пробы, давшей это чтение: показания страны на экране при
+    /// переносе чтения на новый путь остаются теми же, что и само чтение.
+    report: Option<GeoProbeReport>,
     fingerprint: String,
     /// Ревизия настроек в момент, когда вердикт установился, — единственный способ
     /// сказать позже, изменились ли настройки со времени этого вердикта.
@@ -382,6 +462,8 @@ struct Established {
 pub struct GuardController {
     network: Box<dyn NetworkSnapshotReading>,
     geo: Box<dyn GeoProbing>,
+    /// Сервисы адреса: плановая проверка идёт к ним, а не к ipinfo.
+    ip: Box<dyn IpChecking>,
     secrets: Box<dyn SecretStoring>,
     settings: Box<dyn SettingsProviding>,
     enforcer: ProcessEnforcer,
@@ -481,6 +563,7 @@ impl GuardController {
         GuardController {
             network,
             geo,
+            ip: Box::new(UnavailableIpChecker),
             secrets,
             settings,
             enforcer,
@@ -499,6 +582,7 @@ impl GuardController {
                 last_probe_finished: None,
                 last_report: None,
                 last_reading: None,
+                decided_by_address: false,
                 last_network: NetworkSnapshot::default(),
                 pause: PauseBook::default(),
                 terminal_returns: TerminalReturnTracker::default(),
@@ -512,6 +596,13 @@ impl GuardController {
             coalesce_window: COALESCE_WINDOW,
             now: Box::new(SystemTime::now),
         }
+    }
+
+    /// Проверка адреса. Платформа подключает свою (`HttpIpChecker` у Linux); без неё
+    /// каждая проверка кончается полной пробой — как до сервисов адреса.
+    pub fn with_ip_checker(mut self, ip: Box<dyn IpChecking>) -> GuardController {
+        self.ip = ip;
+        self
     }
 
     /// Дорожка пробы задаётся снаружи только ради тестов: им нужен
@@ -773,6 +864,13 @@ impl GuardController {
         // Показания гасим один раз на потерю: они про путь, которого уже нет.
         if should_forget {
             self.forget_report();
+            // Адрес и «Проверено» прошлого пути — туда же: без этого попап
+            // показывал бы их рядом с прочерками.
+            self.inner
+                .lock()
+                .expect("состояние охраны")
+                .snapshot
+                .address_check = None;
         }
         // Пауза, начатая этой потерей, — новый эпизод, и разбор достаётся ему.
         // Уже стоящим потеря ничего не добавляет: эпизод у них свой, со своим разбором.
@@ -806,7 +904,39 @@ impl GuardController {
             geo: outcome.clone(),
             config,
         });
+        self.feed_decision(settings, decision, outcome, fingerprint);
+    }
 
+    /// Сервисы адреса разошлись: какой адрес наш, неизвестно — пауза с причиной
+    /// `ipServicesDisagree`. Локальные улики по-прежнему идут впереди: закрытый
+    /// VPN-клиент остаётся доказательством, что бы ни назвали сервисы.
+    fn feed_disagreement(
+        &self,
+        settings: &Settings,
+        groups: Vec<weto_core::ip_service::AddressGroup>,
+        vpn: VpnAppStatus,
+        tunnel: VpnTunnelStatus,
+        fingerprint: &str,
+    ) {
+        let decision = decide_local(settings.is_enabled, vpn, &tunnel, &settings.guard_config())
+            .unwrap_or(GuardDecision::Unproven(
+                UnprovenReason::IpServicesDisagree { groups },
+            ));
+        self.feed_decision(
+            settings,
+            decision,
+            GeoOutcome::Unavailable("сервисы адреса разошлись".to_string()),
+            fingerprint,
+        );
+    }
+
+    fn feed_decision(
+        &self,
+        settings: &Settings,
+        decision: GuardDecision,
+        outcome: GeoOutcome,
+        fingerprint: &str,
+    ) {
         // Этот ответ откроет эпизод паузы — значит журналу нужен разбор свежести:
         // что было с выходом в момент, когда цели встали. Разбор есть только тогда,
         // когда прежний вердикт правда перестал описывать наш выход: молчание
@@ -1145,7 +1275,9 @@ impl GuardController {
                 inner.pause.episode_reason = Some(Self::pause_reason_text(phase));
                 inner.pause.episode_awaits_answer = matches!(
                     phase.paused_reason(),
-                    Some(UnprovenReason::ExitNotVerified(_))
+                    Some(
+                        UnprovenReason::ExitNotVerified(_) | UnprovenReason::AddressChanged { .. }
+                    )
                 );
                 inner.pause.staleness = inner.pending_staleness.clone();
                 // Новое стояние — новое снятие паузы: pid, которым SIGCONT уходил
@@ -1226,7 +1358,14 @@ impl GuardController {
                 return;
             }
             let text = reason.display_text();
-            inner.pause.episode_awaits_answer = false;
+            // Эпизод, начатый сменой адреса, называет ту же причину уже сказанной:
+            // повторять её незачем, и ждать он продолжает — расхождение ещё может прийти.
+            if inner.pause.episode_reason.as_deref() == Some(text.as_str()) {
+                return;
+            }
+            // Смена адреса сама временная причина: после неё эпизод ещё ждёт ответа.
+            inner.pause.episode_awaits_answer =
+                matches!(reason, UnprovenReason::AddressChanged { .. });
             inner.pause.episode_reason = Some(text.clone());
             text
         };
@@ -1868,8 +2007,35 @@ impl GuardController {
             None => GeoReadingPatch::default(),
         };
         let report = inner.last_report.clone();
+        let address = inner.snapshot.address_check.clone();
+        let by_address = inner.decided_by_address;
+        let has_established = inner.established.is_some();
         let network = inner.last_network.clone();
         drop(inner);
+
+        // Кто решил: проверка адреса или ответ ipinfo. Первое — чтение «из прошлого»
+        // (его нет вовсе, если и прошлого нет), второе — свежее, пока не пришёл отказ.
+        let verdict_origin = if by_address {
+            has_established.then(|| "established".to_string())
+        } else {
+            report.as_ref().map(|r| {
+                match r.outcome() {
+                    GeoOutcome::Resolved(_) => "current",
+                    _ => "established",
+                }
+                .to_string()
+            })
+        };
+        let probed_at = match (&address, by_address) {
+            (Some(check), true) => Some(check.checked_at),
+            _ => report.as_ref().map(|r| r.checked_at),
+        };
+        // Ответы проверки адреса объясняют решение раньше трасс ipinfo.
+        let mut services = address
+            .as_ref()
+            .map(|check| check.traces.clone())
+            .unwrap_or_default();
+        services.extend(report.iter().flat_map(|r| r.traces.clone()));
 
         KillContext {
             reason,
@@ -1881,18 +2047,9 @@ impl GuardController {
                 has_network_path: report.as_ref().map(|r| r.has_network_path),
                 vpn_app_entry: settings.vpn_app.as_ref().map(|app| app.entry.clone()),
                 vpn_app_status: Some(format!("{:?}", vpn)),
-                verdict_origin: report.as_ref().map(|r| {
-                    match r.outcome() {
-                        GeoOutcome::Resolved(_) => "current",
-                        _ => "established",
-                    }
-                    .to_string()
-                }),
-                services: report
-                    .as_ref()
-                    .map(|r| r.traces.clone())
-                    .unwrap_or_default(),
-                probed_at: report.as_ref().map(|r| r.checked_at),
+                verdict_origin,
+                services,
+                probed_at,
                 // Версию вшивает сборка (`WETO_VERSION`), как и у выгрузки
                 // (`weto-config/src/export.rs`): у самого крейта она `0.0.0`,
                 // и в каждую запись журнала уходил этот ноль.
@@ -1912,15 +2069,22 @@ impl GuardController {
     /// Исход приходит параметром, а не выводится из ответа: ответ бывает годным
     /// сам по себе и всё равно отброшенным — путь сменился или настройки успели
     /// измениться, пока проба летела.
+    ///
+    /// Проверка адреса, за которой пошла проба, — часть той же попытки: её трассы
+    /// стоят в записи впереди трасс пробы.
     fn note_check(
         &self,
-        trigger: CheckTrigger,
+        attempt: Attempt<'_>,
         result: CheckOutcome,
         outcome: &GeoOutcome,
         report: &GeoProbeReport,
-        fingerprint: &str,
-        milliseconds: u64,
+        address: &AddressCheck,
     ) {
+        let Attempt {
+            trigger,
+            fingerprint,
+            milliseconds,
+        } = attempt;
         let reading = match outcome {
             GeoOutcome::Resolved(reading) => Some(reading.clone()),
             _ => None,
@@ -1948,7 +2112,47 @@ impl GuardController {
             confirm_source: reading
                 .as_ref()
                 .and_then(|r| r.confirm_source.map(|s| s.name().to_string())),
-            services: report.traces.clone(),
+            services: address
+                .traces
+                .iter()
+                .chain(&report.traces)
+                .cloned()
+                .collect(),
+            detail,
+        });
+    }
+
+    /// Запись о проверке адреса. Согласие — штатный ответ; расхождение и «недостаточно»
+    /// — неудача с подробностью, которую журнал и показывает.
+    fn note_address_check(
+        &self,
+        trigger: CheckTrigger,
+        result: CheckOutcome,
+        check: &AddressCheck,
+        fingerprint: &str,
+        milliseconds: u64,
+    ) {
+        let (ip, detail) = match check.outcome() {
+            AddressOutcome::Agreed(address) => (Some(address), None),
+            AddressOutcome::Disagreed(groups) => (
+                None,
+                Some(weto_core::ip_service::disagreement_text(&groups)),
+            ),
+            AddressOutcome::Insufficient => (None, Some(check.summary())),
+        };
+
+        self.checks.record(CheckEvent {
+            id: new_check_id(),
+            at: SystemTime::now(),
+            trigger,
+            outcome: result,
+            fingerprint: Some(fingerprint.to_string()),
+            duration_milliseconds: Some(milliseconds),
+            ip,
+            country: None,
+            confirmed_country: None,
+            confirm_source: None,
+            services: check.traces.clone(),
             detail,
         });
     }
@@ -2081,7 +2285,12 @@ impl GuardController {
         }));
     }
 
-    /// Запрос к сервисам и его ответ — на фоновой дорожке.
+    /// Проверка и её ответ — на фоновой дорожке.
+    ///
+    /// Сначала сервисы адреса: ко всем активным параллельно, ipinfo не трогается.
+    /// Решает проверка сама, пока адрес известен запомненному чтению или сервисы
+    /// разошлись; иначе за ней идёт полная проба — ipinfo со страной и подтверждение.
+    /// Обе части на одной дорожке: пока одна проверка в полёте, второй не начинается.
     ///
     /// Дорожка освобождается вместе со сторожем: и ответом, и отказом, и паникой.
     /// Пока она занята, второй запрос не уходит — у подтверждающего сервиса лимит,
@@ -2094,9 +2303,11 @@ impl GuardController {
     ) {
         let _in_flight = InFlight(&self.probe);
 
-        let token = self.secrets.load().ok().flatten();
+        // Список читается в момент запроса, а не отправки: правка списка сервисов
+        // вердикта не обесценивает, и следующая проверка идёт уже по новому.
+        let services = self.settings.settings().active_ip_services();
         let started = Instant::now();
-        let report = self.geo.probe(token.as_deref());
+        let check = self.ip.check(&services);
         let elapsed = started.elapsed().as_millis() as u64;
 
         // Ход расписания меряет ответ, а не отправка: частота запросов считается
@@ -2106,7 +2317,35 @@ impl GuardController {
             .expect("состояние охраны")
             .last_probe_finished = Some(Instant::now());
 
-        self.apply_probe(report, revision, fingerprint, trigger, elapsed);
+        let step = self.apply_address_check(&check, revision, &fingerprint, trigger, elapsed);
+
+        if let AddressStep::FullProbe {
+            trigger: probe_trigger,
+            insufficient,
+        } = step
+        {
+            let token = self.secrets.load().ok().flatten();
+            let started = Instant::now();
+            let report = self.geo.probe(token.as_deref());
+            let elapsed = started.elapsed().as_millis() as u64;
+
+            self.inner
+                .lock()
+                .expect("состояние охраны")
+                .last_probe_finished = Some(Instant::now());
+
+            self.apply_probe(
+                report,
+                AfterAddressCheck {
+                    check: &check,
+                    insufficient,
+                },
+                revision,
+                fingerprint,
+                probe_trigger,
+                elapsed,
+            );
+        }
 
         // Отметка ставится после применения: кто ждёт её (`weto-cli check`),
         // прочтёт рядом с ней уже фазу, которую этот ответ принёс.
@@ -2115,6 +2354,218 @@ impl GuardController {
             .expect("состояние охраны")
             .snapshot
             .probed_at = Some((self.now)());
+    }
+
+    /// Ответ проверки адреса — своим проходом, если проверка всё решила сама.
+    ///
+    /// Барьеры те же, что у полной пробы: ревизия настроек и отпечаток выхода, снятые
+    /// на старте. Что делать дальше, решает исход:
+    /// - сервисы разошлись — пауза `ipServicesDisagree`, полной пробы нет;
+    /// - согласились на адресе полного запомненного чтения — решение по этому чтению,
+    ///   ipinfo не зовётся, а чтение переезжает на текущий путь и ревизию;
+    /// - согласились на другом адресе — сразу пауза «Адрес сменился на X», затем
+    ///   полная проба с поводом `addressChanged`;
+    /// - чтения нет или оно неполное — полная проба;
+    /// - согласия нет — полная проба, а ipinfo, назвавший прежний адрес, это «Помехи».
+    fn apply_address_check(
+        self: &Arc<Self>,
+        check: &AddressCheck,
+        expected_revision: u64,
+        expected_fingerprint: &str,
+        trigger: CheckTrigger,
+        milliseconds: u64,
+    ) -> AddressStep {
+        if self.is_shut_down() {
+            return AddressStep::Done;
+        }
+
+        let settings = self.settings.settings();
+        if settings.revision != expected_revision {
+            self.note_address_check(
+                trigger,
+                CheckOutcome::DiscardedSettingsChanged,
+                check,
+                expected_fingerprint,
+                milliseconds,
+            );
+            return AddressStep::Done;
+        }
+
+        let network = self.network.snapshot();
+        let fingerprint = network.verdict_fingerprint();
+        if fingerprint != expected_fingerprint {
+            self.note_address_check(
+                trigger,
+                CheckOutcome::DiscardedPathChanged,
+                check,
+                expected_fingerprint,
+                milliseconds,
+            );
+            return AddressStep::Done;
+        }
+
+        let outcome = check.outcome();
+
+        {
+            let mut inner = self.inner.lock().expect("состояние охраны");
+            inner.snapshot.address_check = Some(check.clone());
+            inner.last_network = network;
+        }
+
+        // Попытка — одна запись. Если за проверкой адреса идёт полная проба, запись
+        // у пробы: трассы проверки впереди, повод — смена адреса или исходный. Своя
+        // запись у проверки только тогда, когда она всё решила сама.
+        match outcome {
+            AddressOutcome::Disagreed(groups) => {
+                self.note_address_check(
+                    trigger,
+                    CheckOutcome::Failed,
+                    check,
+                    &fingerprint,
+                    milliseconds,
+                );
+                self.inner
+                    .lock()
+                    .expect("состояние охраны")
+                    .decided_by_address = true;
+                self.mark_answered(settings.revision, &fingerprint);
+                self.apply_pass(&settings, |this, vpn, tunnel| {
+                    this.feed_disagreement(&settings, groups, vpn, tunnel, &fingerprint);
+                });
+                AddressStep::Done
+            }
+            AddressOutcome::Agreed(address) => {
+                let known = {
+                    let inner = self.inner.lock().expect("состояние охраны");
+                    inner
+                        .established
+                        .as_ref()
+                        .map(|e| (e.reading.clone(), e.report.clone()))
+                };
+                match known {
+                    // Адрес тот же, чтение полное: страна известна, ipinfo незачем.
+                    Some((reading, report))
+                        if reading.ip == address && reading.confirmed_country.is_some() =>
+                    {
+                        self.note_address_check(
+                            trigger,
+                            CheckOutcome::Answered,
+                            check,
+                            &fingerprint,
+                            milliseconds,
+                        );
+                        self.carry_reading(&settings, &fingerprint, reading, report);
+                        AddressStep::Done
+                    }
+                    // Адрес новый: страны для него никто не назвал, цели встают
+                    // сразу, а решает полная проба.
+                    Some((reading, _)) if reading.ip != address => {
+                        self.mark_answered(settings.revision, &fingerprint);
+                        // Показания про прежний адрес к новому не относятся.
+                        self.forget_report();
+                        self.inner
+                            .lock()
+                            .expect("состояние охраны")
+                            .decided_by_address = true;
+                        self.apply_pass(&settings, |this, vpn, tunnel| {
+                            this.feed_verdict(
+                                &settings,
+                                GeoOutcome::AddressChanged {
+                                    observed: address.clone(),
+                                    previous: reading.clone(),
+                                },
+                                vpn,
+                                tunnel,
+                                &fingerprint,
+                            );
+                        });
+                        AddressStep::FullProbe {
+                            trigger: CheckTrigger::AddressChanged,
+                            insufficient: false,
+                        }
+                    }
+                    // Чтения нет или оно неполное: нужна страна.
+                    _ => AddressStep::FullProbe {
+                        trigger,
+                        insufficient: false,
+                    },
+                }
+            }
+            AddressOutcome::Insufficient => AddressStep::FullProbe {
+                trigger,
+                insufficient: true,
+            },
+        }
+    }
+
+    /// Про этот путь при этих настройках ответ получен — любой, включая отказ:
+    /// без отметки такт просил бы пробу заново каждые 300 мс.
+    fn mark_answered(&self, revision: u64, fingerprint: &str) {
+        self.inner.lock().expect("состояние охраны").verdict =
+            Some((revision, fingerprint.to_string()));
+    }
+
+    /// Чтение переезжает на текущий путь и ревизию настроек, и решение принимается
+    /// по нему — как по свежему ответу, без ipinfo. Тот же адрес — тот же выход,
+    /// через какой бы интерфейс он ни шёл, и настройки с тех пор могли смениться:
+    /// решение выводится заново из чтения, а не наследуется.
+    fn carry_reading(
+        self: &Arc<Self>,
+        settings: &Settings,
+        fingerprint: &str,
+        reading: GeoReading,
+        report: Option<GeoProbeReport>,
+    ) {
+        {
+            let mut inner = self.inner.lock().expect("состояние охраны");
+            inner.established = Some(Established {
+                reading: reading.clone(),
+                report: report.clone(),
+                fingerprint: fingerprint.to_string(),
+                revision: settings.revision,
+            });
+            inner.last_reading = Some(reading.clone());
+            inner.last_report = report.clone();
+            inner.snapshot.report = report;
+            inner.announced_loss = None;
+            inner.decided_by_address = true;
+            inner.verdict = Some((settings.revision, fingerprint.to_string()));
+        }
+        self.apply_pass(settings, |this, vpn, tunnel| {
+            this.feed_verdict(
+                settings,
+                GeoOutcome::Resolved(reading.clone()),
+                vpn,
+                tunnel,
+                fingerprint,
+            );
+        });
+    }
+
+    /// Применение ответа своим проходом: обход процессов у него свой и один.
+    /// Настройки и мир читаются непосредственно перед применением, а не на старте
+    /// запроса: пока он летел, целей могло не остаться вовсе.
+    fn apply_pass(
+        self: &Arc<Self>,
+        settings: &Settings,
+        feed: impl FnOnce(&Self, VpnAppStatus, VpnTunnelStatus),
+    ) {
+        let scan = self.enforcer.scan(&self.target_rules(settings));
+
+        let config = settings.guard_config();
+        if !settings.is_enabled || !config.has_targets() {
+            self.inner.lock().expect("состояние охраны").announced_loss = None;
+            self.dispatch(GuardInput::Disarmed, settings, &scan);
+            return;
+        }
+
+        let vpn = self.vpn_app_status(settings, &scan);
+        let tunnel = tunnel_status(
+            settings.vpn_tunnel.as_deref(),
+            &self.inner.lock().expect("состояние охраны").last_network,
+        );
+        feed(self, vpn, tunnel);
+        self.enforce(settings, &scan);
     }
 
     /// Ответ пробы — своим проходом: вход редьюсеру и своё применение.
@@ -2130,11 +2581,16 @@ impl GuardController {
     fn apply_probe(
         self: &Arc<Self>,
         report: GeoProbeReport,
+        after: AfterAddressCheck<'_>,
         expected_revision: u64,
         expected_fingerprint: String,
         trigger: CheckTrigger,
         milliseconds: u64,
     ) {
+        let AfterAddressCheck {
+            check: address,
+            insufficient,
+        } = after;
         // Охрана остановлена: применять ответ некуда и незачем — цели уже
         // продолжены, а такта, который разобрал бы последствия, больше не будет.
         if self.is_shut_down() {
@@ -2144,12 +2600,15 @@ impl GuardController {
         let settings = self.settings.settings();
         if settings.revision != expected_revision {
             self.note_check(
-                trigger,
+                Attempt {
+                    trigger,
+                    fingerprint: &expected_fingerprint,
+                    milliseconds,
+                },
                 CheckOutcome::DiscardedSettingsChanged,
                 &report.outcome(),
                 &report,
-                &expected_fingerprint,
-                milliseconds,
+                address,
             );
             return;
         }
@@ -2158,36 +2617,68 @@ impl GuardController {
         let fingerprint = network.verdict_fingerprint();
         if fingerprint != expected_fingerprint {
             self.note_check(
-                trigger,
+                Attempt {
+                    trigger,
+                    fingerprint: &expected_fingerprint,
+                    milliseconds,
+                },
                 CheckOutcome::DiscardedPathChanged,
                 &report.outcome(),
                 &report,
-                &expected_fingerprint,
-                milliseconds,
+                address,
             );
             return;
         }
 
-        let outcome = self.admissible_outcome(&report);
+        let outcome = self.admissible_outcome(&report, insufficient);
+
+        // Сервисы согласились на A, а ipinfo назвал B ≠ A: провайдер выпустил их
+        // разными выходами, и какой адрес наш, неизвестно. Это расхождение — пауза,
+        // а чтение B не запоминается: вердикт про адрес A страны не получил.
+        let ipinfo_address = match &outcome {
+            GeoOutcome::Resolved(reading) => Some(reading.ip.as_str()),
+            _ => None,
+        };
+        if let Some(groups) = ipinfo_disagreement(address, ipinfo_address) {
+            self.apply_ipinfo_disagreement(
+                groups,
+                &report,
+                address,
+                Attempt {
+                    trigger,
+                    fingerprint: &fingerprint,
+                    milliseconds,
+                },
+                &settings,
+                network,
+            );
+            return;
+        }
+
         let result = if matches!(outcome, GeoOutcome::Resolved(_)) {
             CheckOutcome::Answered
         } else {
             CheckOutcome::Failed
         };
         self.note_check(
-            trigger,
+            Attempt {
+                trigger,
+                fingerprint: &fingerprint,
+                milliseconds,
+            },
             result,
             &outcome,
             &report,
-            &fingerprint,
-            milliseconds,
+            address,
         );
 
         {
             let mut inner = self.inner.lock().expect("состояние охраны");
+            inner.decided_by_address = false;
             if let GeoOutcome::Resolved(reading) = &outcome {
                 inner.established = Some(Established {
                     reading: reading.clone(),
+                    report: Some(report.clone()),
                     fingerprint: fingerprint.clone(),
                     revision: settings.revision,
                 });
@@ -2203,8 +2694,10 @@ impl GuardController {
                     .established
                     .as_ref()
                     .map_or(settings.revision, |e| e.revision);
+                let kept_report = inner.established.as_ref().and_then(|e| e.report.clone());
                 inner.established = Some(Established {
                     reading: previous.clone(),
+                    report: kept_report,
                     fingerprint: fingerprint.clone(),
                     revision,
                 });
@@ -2239,6 +2732,44 @@ impl GuardController {
         self.enforce(&settings, &scan);
     }
 
+    /// Ответ полной пробы разошёлся с согласием сервисов адреса — своим проходом,
+    /// как и расхождение самих сервисов: пауза `ipServicesDisagree` с `ipinfo`
+    /// отдельной группой.
+    ///
+    /// Установленное чтение и «последнее чтение» не трогаются — адрес ipinfo в них
+    /// не попадает. Отчёт пробы остаётся для экрана и журнала: трасса ipinfo объясняет
+    /// расхождение. Отметка «ответ про путь получен» ставится, чтобы повтор шёл
+    /// по расписанию раз в пять секунд, а не каждый такт.
+    fn apply_ipinfo_disagreement(
+        self: &Arc<Self>,
+        groups: Vec<weto_core::ip_service::AddressGroup>,
+        report: &GeoProbeReport,
+        address: &AddressCheck,
+        attempt: Attempt<'_>,
+        settings: &Settings,
+        network: NetworkSnapshot,
+    ) {
+        let fingerprint = attempt.fingerprint.to_string();
+        self.note_check(
+            attempt,
+            CheckOutcome::Failed,
+            &GeoOutcome::Unavailable(weto_core::ip_service::disagreement_text(&groups)),
+            report,
+            address,
+        );
+        {
+            let mut inner = self.inner.lock().expect("состояние охраны");
+            inner.decided_by_address = true;
+            inner.verdict = Some((settings.revision, fingerprint.clone()));
+            inner.last_report = Some(report.clone());
+            inner.last_network = network;
+            inner.snapshot.report = Some(report.clone());
+        }
+        self.apply_pass(settings, |this, vpn, tunnel| {
+            this.feed_disagreement(settings, groups, vpn, tunnel, &fingerprint);
+        });
+    }
+
     /// Правила целей этого прохода — из кэша, разрешаемого заново раз в окно.
     /// Путь из настроек тут лишь отправная точка: у версионного инструмента
     /// он устаревает с первым обновлением, и новый сеанс выпадал бы из-под охраны.
@@ -2266,36 +2797,31 @@ impl GuardController {
 
     /// Что из отчёта годится в основание вердикта.
     ///
-    /// ipinfo ответил — берём его ответ. ipinfo молчит — смотрим, назвал ли
-    /// резервный сервис наш адрес: совпал с адресом прошлого вердикта, значит
-    /// страна та же и перепроверять нечего. Это доказательство неизменности,
-    /// а не снисхождение к давности, и каждый круг доказывается заново.
-    ///
-    /// Путь значения не имеет: тот же адрес означает тот же выход и после смены
-    /// интерфейса — так возвращаются цели, вставшие на потере вердикта.
-    fn admissible_outcome(&self, report: &GeoProbeReport) -> GeoOutcome {
+    /// Сервисы адреса согласия не дали (`insufficient`), и ipinfo назвал адрес
+    /// полного запомненного чтения — это «Помехи»: тот же адрес — тот же выход,
+    /// страна известна, а вернуть цели не мешает только молчание сервисов адреса.
+    /// Назвал другой адрес — его ответ решает как обычный. Молчит — ничего
+    /// не доказано, цели стоят. Остальным путям (адрес новый, чтение неполное)
+    /// ответ ipinfo берётся как есть: прежнего прочтения «адрес совпал, значит
+    /// Помехи» там нет, потому что адрес сверила сама проверка адреса.
+    fn admissible_outcome(&self, report: &GeoProbeReport, insufficient: bool) -> GeoOutcome {
         let outcome = report.outcome();
-        let GeoOutcome::Unavailable(detail) = &outcome else {
+        let (true, GeoOutcome::Resolved(reading)) = (insufficient, &outcome) else {
             return outcome;
         };
 
         let inner = self.inner.lock().expect("состояние охраны");
-        let Some(established) = inner.established.as_ref() else {
-            return outcome;
-        };
-        let Some(address) = report.ip.as_deref() else {
-            return outcome;
-        };
-
-        if address != established.reading.ip {
-            return GeoOutcome::AddressChanged {
-                observed: address.to_string(),
-                previous: established.reading.clone(),
-            };
-        }
-        GeoOutcome::Degraded {
-            previous: established.reading.clone(),
-            detail: detail.clone(),
+        match inner.established.as_ref() {
+            Some(established)
+                if established.reading.ip == reading.ip
+                    && established.reading.confirmed_country.is_some() =>
+            {
+                GeoOutcome::Degraded {
+                    previous: established.reading.clone(),
+                    detail: SERVICES_SILENT_TEXT.to_string(),
+                }
+            }
+            _ => outcome,
         }
     }
 
@@ -2309,6 +2835,7 @@ impl GuardController {
         inner.snapshot.report = None;
         inner.last_report = None;
         inner.last_reading = None;
+        inner.decided_by_address = false;
     }
 }
 

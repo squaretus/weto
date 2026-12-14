@@ -29,7 +29,7 @@ ARCHIVE_DIR=".build/release_build/cli"
 case "$CONFIG" in
     release|debug) ;;
     *)
-        echo "✗ конфигурация — debug или release, а не «$CONFIG»" >&2
+        echo "✗ конфигурация — debug или release, а не «${CONFIG}»" >&2
         exit 2
         ;;
 esac

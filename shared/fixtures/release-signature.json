@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "about": [
+    "Проверка подписи релиза: подпись Ed25519 поверх точных байтов SHA256SUMS, ассет SHA256SUMS.sig — 64 сырых байта подписи.",
+    "Ключ здесь тестовый и годится только для этих случаев; ключ релизов — shared/release/signing-public-key.txt.",
+    "Все значения — base64. Хэши в SHA256SUMS выдуманы.",
+    "Случай со своими sums и signature проверяет их вместо общих. Строка списка — ровно формат sha256sum: сумма, пробел, пробел или звёздочка, имя; имя с двумя разными суммами считается отсутствующим."
+  ],
+  "testPublicKey": "luqRD7KLjv+qMYBwmX1/QzkiQHY/gJFL3tULezopMBM=",
+  "otherPublicKey": "XMZJPDhC8V8d2h8aSPuLwUYRDpi5Ij8MozlT3hszEmg=",
+  "sums": "MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSAgV2V0by05LjEuMC5wa2cKMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiAgd2V0by1jbGktOS4xLjAtbGludXgteDg2XzY0LnRhci5negozMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzICB3ZXRvLTkuMS4wLXg4Nl82NC1saW51eC50YXIuenN0Cg==",
+  "signature": "+Oa9Nea91u0dgzgO57ERJCDVxutXy7dE6oB5rtVyZ3WF2GDh3hMsmRPks9coU7Vztk+l1K5lHg+y6Ffl5mLkDQ==",
+  "cases": [
+    { "name": "подпись верна, ассет есть", "key": "test", "tamper": null, "asset": "Weto-9.1.0.pkg", "expect": { "kind": "ok", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" } },
+    { "name": "подпись верна, ассета нет в SHA256SUMS", "key": "test", "tamper": null, "asset": "Weto-9.2.0.pkg", "expect": { "kind": "assetMissing" } },
+    { "name": "чужой ключ", "key": "other", "tamper": null, "asset": "Weto-9.1.0.pkg", "expect": { "kind": "badSignature" } },
+    { "name": "SHA256SUMS изменён после подписи", "key": "test", "tamper": "flipFirstByteOfSums", "asset": "Weto-9.1.0.pkg", "expect": { "kind": "badSignature" } },
+    { "name": "подпись испорчена", "key": "test", "tamper": "flipFirstByteOfSignature", "asset": "Weto-9.1.0.pkg", "expect": { "kind": "badSignature" } },
+    { "name": "подписи нет", "key": "test", "tamper": "emptySignature", "asset": "Weto-9.1.0.pkg", "expect": { "kind": "badSignature" } },
+    { "name": "одно имя с двумя разными суммами — ассета нет", "key": "test", "tamper": null, "asset": "Weto-9.1.0.pkg",
+      "sums": "MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSAgV2V0by05LjEuMC5wa2cKNDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NDQ0NCAgV2V0by05LjEuMC5wa2cK",
+      "signature": "GDHMi/wYqki71I7Pr+NhYfIRPscVXoEkp6zdjyIdqRIPB8+3aWW0gKE3qUaoGIGTb6cf8oXQq3Ug7xHYPj5zDg==",
+      "expect": { "kind": "assetMissing" } },
+    { "name": "один пробел между суммой и именем — не формат sha256sum, ассета нет", "key": "test", "tamper": null, "asset": "Weto-9.1.0.pkg",
+      "sums": "MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSBXZXRvLTkuMS4wLnBrZwo=",
+      "signature": "JDpo1thDSBuqVO9Qx3l/sfnU2u/oGCBfFG4Ogf/p22tZg7ky9JSkMsJogC5lzuRJA/Md49w9NepxOmXbbqUfBg==",
+      "expect": { "kind": "assetMissing" } },
+    { "name": "двоичный режим «пробел и звёздочка» — ассет есть", "key": "test", "tamper": null, "asset": "Weto-9.1.0.pkg",
+      "sums": "MTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMSAqV2V0by05LjEuMC5wa2cK",
+      "signature": "n0qeIDeqHmhXdVpUrmMss6113i1mADBb4Gp0ZJ1+opKJNN0ZumVNHNwaD/BKOXanDtnVaFpcgS5jSwzWycs+CQ==",
+      "expect": { "kind": "ok", "sha256": "1111111111111111111111111111111111111111111111111111111111111111" } }
+  ]
+}

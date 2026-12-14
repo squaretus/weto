@@ -15,6 +15,15 @@ public struct UpdateFeedConfiguration: Equatable, Sendable {
     /// Расширение ассета релиза, который умеет ставить демон.
     public let assetSuffix: String
 
+    /// Имя ассета, которое строится из версии тега: `{version}` заменяется версией
+    /// без `v`. Ставится только ассет с ровно таким именем — иначе подписанный
+    /// старый ассет выдавался бы за новый.
+    public let assetNameTemplate: String
+
+    /// Открытый ключ подписи релизов: base64 сырых 32 байт Ed25519. Подпись стоит
+    /// на `SHA256SUMS`, а уже суммы удостоверяют каждый ассет.
+    public let releaseSigningPublicKey: String
+
     public let machServiceName: String
 
     /// Путь установленного приложения: демон читает оттуда версию, с которой
@@ -29,6 +38,18 @@ public struct UpdateFeedConfiguration: Equatable, Sendable {
 
     /// Каталог под скачанный пакет: создаётся под root с правами 0700.
     public let workingDirectory: String
+
+    /// Файл root (0600) с закреплённым cdhash приложения: клиентом демона
+    /// считается только процесс с этим cdhash. Пока файла нет, соединения
+    /// не принимаются.
+    public let clientPinPath: String
+
+    /// Право, которым защищено самоудаление: правило «администратор»,
+    /// запрос пароля идёт на стороне клиента.
+    public let uninstallRightName: String
+
+    /// Файл журнала демона (root, 0644, ротация по 1 МБ). `nil` — только системный журнал.
+    public let logFilePath: String?
 
     public let daemonPlistPath: String
     public let daemonBinaryPath: String
@@ -54,11 +75,16 @@ public struct UpdateFeedConfiguration: Equatable, Sendable {
         repository: String,
         appDisplayName: String,
         assetSuffix: String,
+        assetNameTemplate: String,
+        releaseSigningPublicKey: String,
         machServiceName: String,
         installedAppPath: String,
         clientExecutablePaths: [String],
         debugClientExecutableSuffixes: [String],
         workingDirectory: String,
+        clientPinPath: String,
+        uninstallRightName: String,
+        logFilePath: String? = nil,
         daemonPlistPath: String,
         daemonBinaryPath: String,
         logSubsystem: String,
@@ -72,11 +98,16 @@ public struct UpdateFeedConfiguration: Equatable, Sendable {
         self.repository = repository
         self.appDisplayName = appDisplayName
         self.assetSuffix = assetSuffix
+        self.assetNameTemplate = assetNameTemplate
+        self.releaseSigningPublicKey = releaseSigningPublicKey
         self.machServiceName = machServiceName
         self.installedAppPath = installedAppPath
         self.clientExecutablePaths = clientExecutablePaths
         self.debugClientExecutableSuffixes = debugClientExecutableSuffixes
         self.workingDirectory = workingDirectory
+        self.clientPinPath = clientPinPath
+        self.uninstallRightName = uninstallRightName
+        self.logFilePath = logFilePath
         self.daemonPlistPath = daemonPlistPath
         self.daemonBinaryPath = daemonBinaryPath
         self.logSubsystem = logSubsystem
@@ -97,6 +128,11 @@ public struct UpdateFeedConfiguration: Equatable, Sendable {
 
     public var repositoryURL: String {
         "https://github.com/\(owner)/\(repository)"
+    }
+
+    /// Имя ассета релиза для версии тега (без `v`).
+    public func assetName(forVersion version: String) -> String {
+        assetNameTemplate.replacingOccurrences(of: "{version}", with: version)
     }
 
     public var packagePath: String {

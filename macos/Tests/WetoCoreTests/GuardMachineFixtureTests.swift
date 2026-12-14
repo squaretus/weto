@@ -11,7 +11,7 @@ final class GuardMachineFixtureTests: XCTestCase {
 
     func test_every_fixture_case_matches_the_machine() throws {
         let suite = try loadSuite()
-        XCTAssertEqual(suite.version, 3, "версия фикстур разъехалась с раннером")
+        XCTAssertEqual(suite.version, 5, "версия фикстур разъехалась с раннером")
         XCTAssertFalse(suite.cases.isEmpty, "фикстуры пусты — файл не найден или испорчен")
 
         let reading = suite.reading.asReading
@@ -234,10 +234,19 @@ final class GuardMachineFixtureTests: XCTestCase {
         let detail: String?
         let observed: String?
         let cause: String?
+        let groups: [Group]?
+
+        struct Group: Decodable {
+            let address: String
+            let services: [String]
+        }
 
         var asUnproven: UnprovenReason {
             get throws {
                 switch kind {
+                case "ipServicesDisagree":
+                    guard let groups, !groups.isEmpty else { throw Failure("ipServicesDisagree без групп") }
+                    return .ipServicesDisagree(groups.map { AddressGroup(address: $0.address, services: $0.services) })
                 case "geoUnavailable":
                     guard let detail else { throw Failure("geoUnavailable без подробности") }
                     return .geoUnavailable(detail)

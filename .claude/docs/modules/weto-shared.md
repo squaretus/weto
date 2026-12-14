@@ -45,7 +45,11 @@ this layer decides *when* to ask and *what to do* with the answer.
   observation, not by the plan's guess.
 - `macos/Sources/WetoShared/GuardController.swift` — owns the one live `GuardMachine` (the reducer
   lives in `WetoCore`, see `weto-core.md`) plus the network probe: turns triggers into
-  `GuardInput`, applies it, and asks `GuardVM` to enact whatever `GuardEffect` came back
+  `GuardInput`, applies it, and asks `GuardVM` to enact whatever `GuardEffect` came back.
+  The network ask is `runCheck` → `performCheck`: address check first (`IPChecking`), the full probe
+  (`GeoProbing`) only when needed — see the invariants and `decisions/ip-address-services.md`.
+  Callbacks `onAddressCheck` (→ `GuardVM.lastAddressCheck`) and `onCheckFinished` (→
+  `GuardVM.lastCheckedAt`, the end of the whole attempt that `weto check` waits for)
 - `macos/Sources/WetoShared/ProcessEnforcer.swift` — rule cache + single process scan per event;
   `pause(_:)` builds a `PausePlan` (skips only pids the kernel shows stopped *and* the ledger
   knows) and sends `.stop` in `stopOrder`; everything it actually stopped comes back in `fresh`,
@@ -96,7 +100,13 @@ this layer decides *when* to ask and *what to do* with the answer.
   `vpnTunnel` (key `vpnTunnel`, field `.vpnTunnel`) exists for the terminal version only and is
   mutually exclusive with `vpnAppRule` — each setter clears the other side.
   `reloadFromDefaults()` re-reads the suite and applies only the differing fields through the
-  normal setters (see invariants); `weto run` calls it once a second
+  normal setters (see invariants); `weto run` calls it once a second.
+  **Address services** (key `ipServices`, JSON of `[IPService]` with no secret values): `ipServices`,
+  `activeIPServices`, `ipService(named:)`, `ipServiceRequest(for:)`/`activeIPServiceRequests`,
+  `addIPService(_:secretValues:)`, `setIPServiceEnabled`, `removeIPService` — each returns
+  `Result<Void, IPServiceListError>`, the list invariants are checked here at entry. Secret values
+  live in one protected record (account `ip-service-secrets`) held in memory too (the check
+  runs every 5 s; no Keychain read per tick). A list edit is not a `GuardConfigurationChange`
 - `macos/Sources/WetoShared/EventLogStore.swift` — `KillEvent`, one per stopped/killed process; capacity
   is in episodes — the latest `Constants.eventLogEpisodeCapacity` (100) kept whole, trimmed by
   `JournalEpisode.keepingLatest` on `record`, on read and on migration (see invariants)
@@ -105,8 +115,17 @@ this layer decides *when* to ask and *what to do* with the answer.
   `CheckEvent.isWorthRecording` is the filter — see invariants
 - `macos/Sources/WetoShared/JournalFile.swift` — `~/Library/Application Support/weto/journal.json`, temp + rename
 - `macos/Sources/WetoShared/JournalExporter.swift` — the export envelope handed to a human or an agent
+  (`settings.ipServices` with secret header values masked)
+- `macos/Sources/WetoShared/IPServicesCardModel.swift` — the state of the «Сервисы адреса» card:
+  rows (`IPServiceRow`, last answer from `GuardVM.lastAddressCheck`), add form, header editor,
+  the add-time check (same `IPChecking`, compared with the current exit), save only after an
+  acceptable result; texts in `IPServicesCardText` are identical to `weto-core/src/ip_service.rs`
+  on Linux and Windows
 - `macos/Sources/WetoShared/LaunchAgentController.swift` — `~/Library/LaunchAgents/com.weto.app.plist`
-- `macos/Sources/WetoShared/Maintenance.swift` — `closeApp` and full `uninstall` plan.
+- `macos/Sources/WetoShared/Maintenance.swift` — `closeApp`, `authorizeUninstall()` (the
+  administrator password, asked **before** the first removal step: a refusal leaves Weto whole and
+  running; `nil` when there is no daemon) and full `uninstall(authorization:)` plan. It erases both
+  Keychain records — `token` and `ip-service-secrets` — in one step.
   The bundle, the daemon's files, `/var/db/weto` and the package receipt are root-owned and
   removed by the daemon from paths in `UpdateFeedConfiguration`; the app used to `rm -rf` its
   own bundle, hit permissions and reported success anyway, so it stayed in `/Applications`.
@@ -146,18 +165,29 @@ this layer decides *when* to ask and *what to do* with the answer.
 - `JournalExporter.make(settings:events:at:osVersion:) → JournalExport`; `JournalExport.encoded()`,
   `JournalExport.fileName(at:)`
 - `LaunchAgentManaging.enable() / disable() / bootout()`, `isInstalled`, `pointsAtCurrentBundle`
-- `Maintenance.closeApp() → Result<Void, LaunchAgentError>`, `uninstall() → MaintenanceResult`
+- `Maintenance.closeApp() → Result<Void, LaunchAgentError>`,
+  `authorizeUninstall() → Result<UninstallApproval?, UninstallRefusal>`,
+  `uninstall(authorization:) → MaintenanceResult` (`UninstallApproval`/`UninstallRefusal` are
+  typealiases of `UpdateKit` types, so the settings screen does not import the package)
+- `GuardVM.lastAddressCheck: AddressCheckReport?` (what each service answered and the agreement),
+  `GuardVM.lastCheckedAt` — the end of the whole check (address check plus the probe, if it ran)
 - `AppCoordinator.update` — an `UpdateController` from `macos/Packages/UpdateKit`, built from
   `WetoUpdate.configuration`; `AppCoordinator.updateWindow` owns the dialog presenter.
   The mechanism itself is documented in `modules/update-kit.md`
 - `WetoUpdateTheme.make(for:) → UpdateTheme` — the only weto-specific part of the dialog
 - `UpdateInstalling.requestInstall(completion:)`, `requestLastFailure(completion:)`;
-  `HelperUninstalling.uninstallHelper(completion:)`
+  `HelperUninstalling.uninstallHelper(authorization:completion:)`, `authorizeUninstall()`
 - `StatusPresentation.explanation(for:) → StatusExplanation` — the three popup
   lines (what weto did / why / what's next); `shouldExplain(_:)` gates them off for `.disabled`
   and `.protected`, where there is nothing to explain. No countdown in the «what's next» line:
   each standing target's pill already shows one, and a second timer above them only repeated them
-- `StatusPresentation.lines(for:reading:)`, `lines(for:report:timeZone:)`, `detail(for:reading:)`
+- `StatusPresentation.lines(for:reading:)`, `lines(for:report:timeZone:)`, `detail(for:reading:)`,
+  `lines(for:report:addressCheck:reading:timeZone:)` — the popup with the address check in hand:
+  `IP` + `Адрес: <who named it>; <who was silent>` + ipinfo/confirmation countries (from the
+  probe report if it is about this address, else from the remembered reading), `Проверено`; on a
+  disagreement one `IP` line per address (the second and later with an **empty key**, rendered
+  without «:» — `StatusLine.id` is key+value for that reason). A report older than the address
+  check is not an answer to it: during the probe after an address change it is not a disagreement
 - `GuardVM.terminalReturns: [Int32: TerminalReturnState]` — цели, оставшиеся в фоне после снятия паузы;
   `GuardVM.returnToTerminal(pid:)` — кнопка «Вернуть в терминал», живёт до первого нажатия
 - `GuardVM.showTerminal(for pid:) → Bool` — поднимает окно через `TerminalLocating`, когда нажатие
@@ -213,7 +243,11 @@ this layer decides *when* to ask and *what to do* with the answer.
   with nothing on the books to thaw it.
 - `UserDefaults` writes on every settings setter (write-through, no batching) and on every
   journal `record`/`clear`.
-- Keychain write on `setIPInfoToken`; `Maintenance.uninstall` writes `nil` to the same account.
+- Keychain write on `setIPInfoToken`; `Maintenance.uninstall` writes `nil` to the same account and
+  to `ip-service-secrets`. `addIPService`/`removeIPService` write the secret record (whole,
+  replaced) *before* the list — a service whose secrets were refused by the store is not added;
+  an unreadable existing record is never overwritten (`secretsNotSaved`).
+- Network: every 5 s one request per active address service (`IPChecker`).
 - Filesystem: writes/removes `~/Library/LaunchAgents/com.weto.app.plist`, removes the flag
   cache directory, spawns a detached `bash` that `rm -rf`s the `.app` after our pid exits.
 - Spawns `launchctl bootout/bootstrap` for `gui/<uid>/com.weto.app`.
@@ -228,6 +262,28 @@ this layer decides *when* to ask and *what to do* with the answer.
   All stored and cancelled — see invariants.
 
 ## Invariants / assumptions
+- **A check is address first, probe second, and it is one flight.** `performCheck`: ask the active
+  address services; `disagreed` → pause `ipServicesDisagree`, no probe; `agreed` equal to the
+  remembered reading **and that reading is complete** (`EstablishedReading.isComplete` — a confirmed
+  country exists) → `carryOver`, no ipinfo; otherwise the full probe. An incomplete reading goes to
+  ipinfo on every check until it becomes complete, because its decision was «не доказано». A second
+  check does not start while one flies (`isProbeInFlight`); a skipped press is the only recorded skip.
+- **Both answers are stale-checked.** The address answer passes the same barrier as the probe's
+  (`admissibleFingerprint`: settings revision and exit fingerprint captured at the start must still
+  match; otherwise `discardedSettingsChanged`/`discardedPathChanged` in the check journal). The probe
+  after a *new address* is also checked against it — `applyLatestNetworkOutcome(…address:…)`.
+- **`answeredPath` stands for «a reply about this path and revision has been received, though there is
+  no reading behind it»** — a disagreement, a new address waiting for ipinfo, silence. Without it
+  `evaluate` would announce a loss every tick and ask again after `debounceInterval` instead of
+  every 5 s. The key is revision + fingerprint, so a settings change or another path no longer
+  matches it; it is also cleared on stop, when the guard is disarmed and when a loss is announced.
+  `established` is untouched by a disagreement.
+- **ipinfo-vs-services disagreement is not remembered.** When the services agreed on A and ipinfo
+  named B ≠ A, the report is published (the popup shows the ipinfo trace), the check-journal record
+  is a failure with the disagreement text and **no** country, and the reading B is not stored.
+- **A list edit is not a guard event.** `SettingsStore` edits of address services neither bump the
+  revision nor void the verdict (like the pause ceiling); the next check takes the new list. The
+  secret record is read once at init and on `reloadFromDefaults`, then lives in memory.
 - **The terminal mode of a paused foreground target is weto's to return.** Under tmux the pane
   shell cannot be held stopped — the tmux server continues it at once — so mid-pause it sees its
   job stopped, takes the terminal and switches its mode; `claude` never re-enters raw mode and
@@ -285,7 +341,8 @@ this layer decides *when* to ask and *what to do* with the answer.
   question does not depend on whether the guard needs a verdict. Before this, the popup went
   silent about the country exactly when the user pressed the button to see it.
 - **One request per press.** `GuardVM.recheckNow()` refuses to start while `isProbing`:
-  `free.freeipapi.com` allows 60 requests/minute and the poll loop already spends 12.
+  `free.freeipapi.com` allows 60 requests/minute (the full probe is rarer now, but a press
+  always includes the address check).
 - **The launchd copy *is* the `com.weto.app` job.** launchd puts `XPC_SERVICE_NAME=com.weto.app`
   into the environment of the copy it started (a copy launched via `open` gets a long
   `application.com.weto.app.…` instead). `LaunchAgentController.isRunningAsAgent` reads exactly

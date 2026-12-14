@@ -15,7 +15,7 @@ enum StatusText {
 
     /// Подписи выровнены по колонке в десять знаков; длиннее неё только
     /// «Обновление:» — она отделяется одним пробелом, а не обрезается.
-    private static func row(_ label: String, _ value: String) -> String {
+    static func row(_ label: String, _ value: String) -> String {
         let caption = label + ":"
         guard caption.count < 10 else { return caption + " " + value }
         return caption.padding(toLength: 10, withPad: " ", startingAt: 0) + value
@@ -38,6 +38,8 @@ enum StatusText {
         }
 
         lines.append(contentsOf: readout(reading: status.reading, outgoing: status.outgoing, vpn: status.vpn))
+        if !status.ipServices.isEmpty { lines.append(row("Сервисы", status.ipServices.joined(separator: ", "))) }
+        if let check = status.addressCheck { lines.append(row("Адрес", check.text)) }
         lines.append(contentsOf: targetLines(status.targets))
         lines.append(row("Таймаут", timeoutText(seconds: status.pauseCeilingSeconds)))
         // Только когда есть что сказать: «обновлений нет» статусу не нужно.
@@ -144,6 +146,7 @@ enum StatusText {
         return [
             row("VPN", vpn),
             row("Цели", settings.targets.isEmpty ? noTargets : settings.targets.map(displayName).joined(separator: ", ")),
+            row("Сервисы", settings.activeIPServices.map(\.name).joined(separator: ", ")),
             row("Чёрный", lists(.blocked)),
             row("Белый", lists(.allowed)),
             row("Таймаут", timeoutText(seconds: settings.pauseCeiling.rawValue)),

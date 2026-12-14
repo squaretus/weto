@@ -57,14 +57,40 @@ public struct HTTPTransportError: LocalizedError {
 /// хостов, и переиспользовать внутри неё было нечего.
 public struct URLSessionHTTPFetcher: HTTPFetching {
 
-    private let configuration: URLSessionConfiguration
+    /// Куда запрос вправе идти по `Location`.
+    public enum RedirectPolicy: Sendable {
+        /// За любым перенаправлением (пробы ipinfo и подтверждения).
+        case follow
+        /// Ни за каким: ответ 3xx остаётся ответом и читается как отказ по коду.
+        case refuse
+        /// Только на адреса, которые одобрила проверка: чужой хост в `Location` — отказ по коду.
+        case only(@Sendable (URL) -> Bool)
 
-    public init(timeout: TimeInterval = Constants.geoRequestTimeoutSeconds) {
+        public func allows(_ url: URL?) -> Bool {
+            switch self {
+            case .follow: return true
+            case .refuse: return false
+            case .only(let isAllowed): return url.map(isAllowed) ?? false
+            }
+        }
+    }
+
+    private let configuration: URLSessionConfiguration
+    private let redirectPolicy: RedirectPolicy
+
+    /// `.refuse` — для запросов с секретными заголовками (сервисы адреса): перенаправление
+    /// на чужой хост унесло бы их с собой. `.only` — для скачивания обновления: исполняемый
+    /// файл не должен прийти с хоста, которого нет в списке доверенных.
+    public init(
+        timeout: TimeInterval = Constants.geoRequestTimeoutSeconds,
+        redirectPolicy: RedirectPolicy = .follow
+    ) {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         configuration.urlCache = nil
         configuration.timeoutIntervalForRequest = timeout
         self.configuration = configuration
+        self.redirectPolicy = redirectPolicy
     }
 
     public func fetch(from url: URL, headers: [String: String]) async throws -> HTTPResponse {
@@ -74,7 +100,7 @@ public struct URLSessionHTTPFetcher: HTTPFetching {
             request.setValue(value, forHTTPHeaderField: key)
         }
 
-        let metrics = MetricsCollector()
+        let metrics = MetricsCollector(redirectPolicy: redirectPolicy)
         let session = URLSession(configuration: configuration, delegate: metrics, delegateQueue: nil)
         // Сессия держит делегата сильной ссылкой до инвалидации: без неё и делегат,
         // и соединение жили бы до конца процесса.
@@ -114,6 +140,20 @@ private final class MetricsCollector: NSObject, URLSessionDataDelegate, @uncheck
     private var buffers: [Int: Data] = [:]
     private var phases: [Int: NetworkPhases] = [:]
     private var continuations: [Int: CheckedContinuation<(Data, URLResponse), Error>] = [:]
+    private let redirectPolicy: URLSessionHTTPFetcher.RedirectPolicy
+
+    init(redirectPolicy: URLSessionHTTPFetcher.RedirectPolicy) {
+        self.redirectPolicy = redirectPolicy
+    }
+
+    /// `nil` в `completionHandler` — не идти по `Location`: задача завершается самим ответом 3xx.
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(redirectPolicy.allows(request.url) ? request : nil)
+    }
 
     func register(_ task: URLSessionTask, continuation: CheckedContinuation<(Data, URLResponse), Error>) {
         lock.lock(); continuations[task.taskIdentifier] = continuation; buffers[task.taskIdentifier] = Data(); lock.unlock()

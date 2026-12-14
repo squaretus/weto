@@ -1537,6 +1537,7 @@ dependencies = [
 name = "weto-ffi"
 version = "0.0.0"
 dependencies = [
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
@@ -1596,6 +1597,7 @@ dependencies = [
 name = "weto-update"
 version = "0.0.0"
 dependencies = [
+ "ring",
  "serde",
  "serde_json",
  "tar",

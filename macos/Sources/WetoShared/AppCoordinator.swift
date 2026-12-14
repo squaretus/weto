@@ -19,6 +19,9 @@ public final class AppCoordinator {
     /// с завершениями — «нажал и ничего не произошло» разбирают именно по нему.
     public let checkLog: CheckLogStore
     public let guardVM: GuardVM
+
+    /// Проверка адреса одним сервисом из окна настроек — тот же `IPChecker`, что и у охраны.
+    public let ipChecker: IPChecking
     public let update: UpdateController
 
     /// Окно обновления держится координатором: контроллер знает только о флаге
@@ -49,6 +52,9 @@ public final class AppCoordinator {
             opener: SystemURLOpener()
         )
 
+        let ipChecker = IPChecker()
+        self.ipChecker = ipChecker
+
         self.guardVM = GuardVM(
             settings: settings,
             eventLog: eventLog,
@@ -61,6 +67,7 @@ public final class AppCoordinator {
                 ),
                 token: { [box = settings.tokenBox] in box.value }
             ),
+            ipChecker: ipChecker,
             locator: ProcessRegistry(),
             signaler: ProcessSignaler(),
             ledger: StoppedLedger(),

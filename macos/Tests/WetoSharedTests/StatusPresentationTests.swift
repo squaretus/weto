@@ -94,8 +94,8 @@ final class StatusPresentationTests: XCTestCase {
         let e = StatusPresentation.explanation(for: machine.phase)
         XCTAssertEqual(e.title, "На страже")
         XCTAssertEqual(e.action, "Цели работают")
-        XCTAssertEqual(e.evidence, "Не удалось определить внешний адрес: таймаут запроса")
-        XCTAssertEqual(e.next, "Адрес 203.0.113.28 доказанно тот же — жду восстановления ipinfo")
+        XCTAssertEqual(e.evidence, "Сервисы адреса не ответили, ipinfo назвал прежний адрес 203.0.113.28")
+        XCTAssertEqual(e.next, "Адрес 203.0.113.28 доказанно тот же — жду ответа сервисов адреса")
 
         // Ответа нет вовсе — цели встают той же пробой, без всякого «ещё N».
         XCTAssertEqual(
@@ -269,6 +269,168 @@ final class StatusPresentationTests: XCTestCase {
                 StatusLine(key: "freeipapi", value: "KZ"),
                 StatusLine(key: "Проверено", value: "02:40:00"),
             ]
+        )
+    }
+
+    // MARK: - Сервисы адреса
+
+    private func answer(_ name: String, _ address: String) -> IPServiceReading {
+        IPServiceReading(id: name, name: name, answer: .address(address))
+    }
+
+    private func silent(_ name: String) -> IPServiceReading {
+        IPServiceReading(id: name, name: name, answer: .failure(.http(429)))
+    }
+
+    private func check(_ readings: IPServiceReading...) -> AddressCheckReport {
+        AddressCheckReport(readings: readings, checkedAt: moment)
+    }
+
+    private let utc = TimeZone(identifier: "UTC")!
+
+    private var fullReport: GeoProbeReport {
+        GeoProbeReport(
+            ip: "203.0.113.28", ipinfo: .answered("KZ"), confirmation: .answered("KZ"),
+            confirmSource: .freeipapi, hasNetworkPath: true, checkedAt: moment.addingTimeInterval(-600)
+        )
+    }
+
+    func test_agreement_names_the_services_and_shows_the_time_of_the_address_check() {
+        let lines = StatusPresentation.lines(
+            for: .protected(reading), report: fullReport,
+            addressCheck: check(answer("geojs", "203.0.113.28"), answer("myip", "203.0.113.28")),
+            timeZone: utc
+        )
+        XCTAssertEqual(lines, [
+            StatusLine(key: "IP", value: "203.0.113.28"),
+            StatusLine(key: "Адрес", value: "geojs, myip"),
+            StatusLine(key: "ipinfo", value: "KZ"),
+            StatusLine(key: "freeipapi", value: "KZ"),
+            StatusLine(key: "Проверено", value: "02:40:00"),
+        ])
+    }
+
+    func test_agreement_lists_the_silent_services_after_a_semicolon() {
+        let one = StatusPresentation.lines(
+            for: .protected(reading), report: fullReport,
+            addressCheck: check(answer("geojs", "203.0.113.28"), answer("myip", "203.0.113.28"), silent("ifconfig")),
+            timeZone: utc
+        )
+        XCTAssertEqual(one[1], StatusLine(key: "Адрес", value: "geojs, myip; ifconfig не ответил"))
+
+        let two = StatusPresentation.lines(
+            for: .protected(reading), report: fullReport,
+            addressCheck: check(
+                answer("geojs", "203.0.113.28"), answer("myip", "203.0.113.28"), silent("ifconfig"), silent("whoami")
+            ),
+            timeZone: utc
+        )
+        XCTAssertEqual(two[1], StatusLine(key: "Адрес", value: "geojs, myip; ifconfig, whoami не ответили"))
+    }
+
+    /// Полной пробы не было — страны берутся из запомненного чтения, а не из прочерков.
+    func test_agreement_takes_countries_from_the_reading_when_there_is_no_report() {
+        let lines = StatusPresentation.lines(
+            for: .protected(reading), report: nil,
+            addressCheck: check(answer("geojs", "203.0.113.28")),
+            timeZone: utc
+        )
+        XCTAssertEqual(lines.map(\.key), ["IP", "Адрес", "ipinfo", "freeipapi", "Проверено"])
+        XCTAssertEqual(lines.map(\.value), ["203.0.113.28", "geojs", "KZ", "KZ", "02:40:00"])
+    }
+
+    func test_disagreement_shows_a_line_per_address_with_blank_keys_after_the_first() {
+        let lines = StatusPresentation.lines(
+            for: .paused(since: t0, reason: .ipServicesDisagree([])), report: fullReport,
+            addressCheck: check(
+                answer("geojs", "203.0.113.28"), answer("myip", "203.0.113.28"), answer("ifconfig", "198.51.100.7")
+            ),
+            timeZone: utc
+        )
+        XCTAssertEqual(lines, [
+            StatusLine(key: "IP", value: "203.0.113.28 — geojs, myip"),
+            StatusLine(key: "", value: "198.51.100.7 — ifconfig"),
+            StatusLine(key: "ipinfo", value: "KZ"),
+            StatusLine(key: "Проверено", value: "02:40:00"),
+        ])
+        XCTAssertEqual(Set(lines.map(\.id)).count, lines.count, "строки различимы для списка")
+    }
+
+    /// Сервисы согласились на A, а ipinfo назвал B: строка на адрес, ipinfo — отдельной группой;
+    /// страна ipinfo про не тот адрес в строки не идёт.
+    func test_an_ipinfo_address_that_differs_from_the_agreed_one_is_shown_as_a_disagreement() {
+        let report = GeoProbeReport(
+            ip: "198.51.100.99", ipinfo: .answered("KZ"), confirmation: .answered("KZ"),
+            confirmSource: .freeipapi, hasNetworkPath: true, checkedAt: moment.addingTimeInterval(1)
+        )
+        let lines = StatusPresentation.lines(
+            for: .paused(since: t0, reason: .ipServicesDisagree([])), report: report,
+            addressCheck: check(answer("geojs", "203.0.113.28")),
+            timeZone: utc
+        )
+        XCTAssertEqual(lines, [
+            StatusLine(key: "IP", value: "203.0.113.28 — geojs"),
+            StatusLine(key: "", value: "198.51.100.99 — ipinfo"),
+            StatusLine(key: "Проверено", value: "02:40:00"),
+        ])
+    }
+
+    /// Отчёт старше проверки адреса описывает прежний адрес, а не ответ ipinfo на эту проверку:
+    /// пока идёт проба после смены адреса, расхождения он не показывает.
+    func test_a_report_older_than_the_address_check_is_not_a_disagreement() {
+        let lines = StatusPresentation.lines(
+            for: .paused(since: t0, reason: .addressChanged(observed: "203.0.113.28")),
+            report: GeoProbeReport(
+                ip: "198.51.100.99", ipinfo: .answered("KZ"), confirmation: .answered("KZ"),
+                confirmSource: .freeipapi, hasNetworkPath: true, checkedAt: moment.addingTimeInterval(-600)
+            ),
+            addressCheck: check(answer("geojs", "203.0.113.28")),
+            timeZone: utc
+        )
+        XCTAssertEqual(lines.first, StatusLine(key: "IP", value: "203.0.113.28"))
+        XCTAssertEqual(lines[1], StatusLine(key: "Адрес", value: "geojs"))
+    }
+
+    func test_insufficient_answers_with_ipinfo_name_ipinfo_as_the_source_of_the_address() {
+        let lines = StatusPresentation.lines(
+            for: .interference(reading, reason: .geoUnavailable("сервисы адреса не ответили")),
+            report: fullReport,
+            addressCheck: check(silent("geojs"), silent("myip")),
+            timeZone: utc
+        )
+        XCTAssertEqual(lines, [
+            StatusLine(key: "IP", value: "203.0.113.28 — ipinfo"),
+            StatusLine(key: "Адрес", value: "geojs, myip не ответили"),
+            StatusLine(key: "ipinfo", value: "KZ"),
+            StatusLine(key: "freeipapi", value: "KZ"),
+            StatusLine(key: "Проверено", value: "02:40:00"),
+        ])
+    }
+
+    func test_without_an_address_check_the_old_lines_stay() {
+        XCTAssertEqual(
+            StatusPresentation.lines(for: .protected(reading), report: nil, addressCheck: nil, reading: reading),
+            StatusPresentation.lines(for: .protected(reading), reading: reading)
+        )
+    }
+
+    /// Помехи — это ответ ipinfo при молчании сервисов адреса, а не «ipinfo молчит».
+    func test_interference_says_that_the_address_services_were_silent() {
+        let e = StatusPresentation.explanation(
+            for: .interference(reading, reason: .geoUnavailable("сервисы адреса не ответили"))
+        )
+        XCTAssertEqual(e.evidence, "Сервисы адреса не ответили, ipinfo назвал прежний адрес 203.0.113.28")
+        XCTAssertEqual(e.next, "Адрес 203.0.113.28 доказанно тот же — жду ответа сервисов адреса")
+    }
+
+    func test_a_disagreement_pause_names_the_groups() {
+        let reason = UnprovenReason.ipServicesDisagree([
+            AddressGroup(address: "203.0.113.28", services: ["geojs", "myip"]),
+            AddressGroup(address: "198.51.100.7", services: ["ifconfig"]),
+        ])
+        XCTAssertEqual(
+            StatusPresentation.explanation(for: .paused(since: t0, reason: reason)).evidence,
+            "Сервисы адреса разошлись: geojs, myip — 203.0.113.28; ifconfig — 198.51.100.7"
         )
     }
 

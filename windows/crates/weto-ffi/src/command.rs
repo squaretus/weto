@@ -16,6 +16,8 @@ use weto_config::settings::{GeoListKind, Settings, Target, Theme};
 use weto_core::pause_ceiling::PauseCeiling;
 use weto_guard::shared_settings::SharedSettings;
 
+use crate::ip_services::HeaderInput;
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(
     tag = "command",
@@ -73,6 +75,26 @@ pub enum Command {
     /// Окно закрыто крестиком — отсрочка на три часа, как на macOS.
     DismissUpdate,
     SetAutoInstall {
+        enabled: bool,
+    },
+    /// Один запрос к сервису, который ещё не добавлен: ответ и вывод для окна.
+    /// Идёт в сеть до пяти секунд — зовущий не должен быть потоком интерфейса.
+    TestIpService {
+        url: String,
+        json_field: Option<String>,
+        headers: Vec<HeaderInput>,
+    },
+    AddIpService {
+        name: String,
+        url: String,
+        json_field: Option<String>,
+        headers: Vec<HeaderInput>,
+    },
+    RemoveIpService {
+        id: String,
+    },
+    SetIpServiceEnabled {
+        id: String,
         enabled: bool,
     },
 }
@@ -190,6 +212,9 @@ pub fn apply_to_settings(
             let theme = Theme::from(*theme);
             settings.edit(|s| s.theme = theme);
             Ok(())
+        }
+        Command::SetIpServiceEnabled { id, enabled } => {
+            crate::ip_services::set_service_enabled(settings, id, *enabled)
         }
         _ => return None,
     };
@@ -343,6 +368,81 @@ mod tests {
         assert_eq!(
             apply_to_settings(&Command::SetToken { token: "x".into() }, &settings, &target),
             None
+        );
+        // Нужны секреты или сеть — исполняет приложение.
+        for command in [
+            parse(
+                r#"{"command":"testIpService","url":"https://a.example","jsonField":null,"headers":[]}"#,
+            ),
+            parse(
+                r#"{"command":"addIpService","name":"a","url":"https://a.example","jsonField":null,"headers":[]}"#,
+            ),
+            parse(r#"{"command":"removeIpService","id":"x"}"#),
+        ] {
+            assert_eq!(apply_to_settings(&command, &settings, &target), None);
+        }
+    }
+
+    #[test]
+    fn ip_service_commands_arrive_as_camel_case_json() {
+        assert_eq!(
+            parse(
+                r#"{"command":"testIpService","url":"https://a.example/ip","jsonField":"data.ip",
+                    "headers":[{"name":"Accept","value":"text/plain","secret":false},
+                               {"name":"X-Api-Key","value":"k","secret":true}]}"#
+            ),
+            Command::TestIpService {
+                url: "https://a.example/ip".into(),
+                json_field: Some("data.ip".into()),
+                headers: vec![
+                    HeaderInput {
+                        name: "Accept".into(),
+                        value: "text/plain".into(),
+                        secret: false
+                    },
+                    HeaderInput {
+                        name: "X-Api-Key".into(),
+                        value: "k".into(),
+                        secret: true
+                    },
+                ],
+            }
+        );
+        assert_eq!(
+            parse(
+                r#"{"command":"addIpService","name":"a","url":"https://a.example","jsonField":null,"headers":[]}"#
+            ),
+            Command::AddIpService {
+                name: "a".into(),
+                url: "https://a.example".into(),
+                json_field: None,
+                headers: vec![],
+            }
+        );
+        assert_eq!(
+            parse(r#"{"command":"removeIpService","id":"geojs"}"#),
+            Command::RemoveIpService { id: "geojs".into() }
+        );
+        assert_eq!(
+            parse(r#"{"command":"setIpServiceEnabled","id":"geojs","enabled":false}"#),
+            Command::SetIpServiceEnabled {
+                id: "geojs".into(),
+                enabled: false
+            }
+        );
+    }
+
+    #[test]
+    fn switching_a_service_edits_the_settings_with_the_shared_refusal() {
+        let (_home, settings, _paths) = settings();
+        let off = Command::SetIpServiceEnabled {
+            id: "geojs".into(),
+            enabled: false,
+        };
+
+        assert_eq!(
+            apply_to_settings(&off, &settings, &target),
+            Some(Err(weto_core::ip_service::LAST_ACTIVE_TEXT.to_string()))
         );
     }
 }

@@ -68,6 +68,37 @@ struct ServiceManager {
         path.contains("/.build/") || path.contains("/target/")
     }
 
+    /// Первый на пути от бинарника к `top` компонент, которому системную службу доверить
+    /// нельзя: владелец не `owner` (root — `0`) или запись открыта группе либо всем.
+    /// Подменить такой файл или каталог может не-root, и root запустил бы его код при
+    /// следующем старте. `nil` — вся цепочка закрыта.
+    ///
+    /// Путь сперва разворачивается (симлинк в `ProgramArguments` launchd пройдёт сам, и
+    /// подменить можно то, на что он ведёт); не читается он — не доверен. У настоящей
+    /// системы `top` — `/`; владелец и верх цепочки параметрами стали ради теста
+    /// на временных каталогах, где root нет.
+    static func untrustedComponent(executable: String, owner: uid_t, top: String) -> String? {
+        let resolved = URL(fileURLWithPath: executable).resolvingSymlinksInPath().path
+        var current = resolved
+        guard FileManager.default.fileExists(atPath: resolved) else { return executable }
+        while true {
+            var info = stat()
+            if lstat(current, &info) != 0 || info.st_uid != owner || info.st_mode & 0o022 != 0 {
+                return current
+            }
+            let parent = (current as NSString).deletingLastPathComponent
+            if current == top || parent == current { return nil }
+            current = parent
+        }
+    }
+
+    /// Отказ в установке системной службы — дословно, одинаков на обеих платформах.
+    static func untrustedBinaryText(_ path: String) -> String {
+        "Системная служба запускает weto от root, поэтому файл и его каталоги должны "
+            + "принадлежать root и быть закрыты для записи остальным: \(path). "
+            + "Установите weto в /usr/local/bin."
+    }
+
     enum InstallOutcome: Equatable {
         /// Задания не было — оно загружено впервые.
         case installed(warnings: [String])

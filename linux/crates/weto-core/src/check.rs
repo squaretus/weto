@@ -35,6 +35,9 @@ pub enum CheckTrigger {
     /// кого остановила прошлая жизнь процесса. Журнал завершений про это молчит
     /// по построению, а молча пустое чтение учёта неотличимо от «возобновлять нечего».
     StartupRecovery,
+    /// Полная проба, начатая потому, что сервисы адреса назвали адрес, которого
+    /// запомненное чтение не знает: стране нужен ipinfo.
+    AddressChanged,
 }
 
 impl CheckTrigger {
@@ -45,6 +48,7 @@ impl CheckTrigger {
             CheckTrigger::Schedule => "расписание",
             CheckTrigger::SettingsChange => "правка настроек",
             CheckTrigger::StartupRecovery => "восстановление после падения",
+            CheckTrigger::AddressChanged => "сменился адрес",
         }
     }
 }
@@ -130,7 +134,8 @@ impl CheckEvent {
             CheckTrigger::Manual
             | CheckTrigger::NetworkChange
             | CheckTrigger::SettingsChange
-            | CheckTrigger::StartupRecovery => true,
+            | CheckTrigger::StartupRecovery
+            | CheckTrigger::AddressChanged => true,
             CheckTrigger::Schedule => self.outcome.is_failed_request(),
         }
     }

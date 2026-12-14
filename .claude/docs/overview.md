@@ -48,7 +48,31 @@ turns a decision into one of six phases and either keeps targets running, pauses
    machine-wide fingerprint reads a second VPN reconnecting beside the working tunnel as a path
    change. Once the verdict is lost, `.verdictLost` does nothing further while paused or
    terminated — only a real probe answer moves those phases.
-5. **Probe.** `GeoProbe.probe()`: Keychain token → ipinfo Lite (`v4.api.ipinfo.io`),
+5. **Address check first, probe only when needed.** Every network ask (`.geoSchedule`, a path
+   change, the button) enters `GuardController.runCheck` → `performCheck`: `IPChecking.check` asks
+   all *active address services* in parallel (default built-in `geojs`, `get.geojs.io/v1/ip.json`;
+   https only, no redirects, a session per request; secret header values come from
+   `SettingsStore` memory, loaded from the Keychain record `ip-service-secrets`) for the external
+   IPv4, and `AddressCheck.agreement` reduces the answers: 1 service — it must answer; 2 — both,
+   the same address; 3+ — two the same and no one different. Silence is `insufficient`, not a
+   disagreement. Then:
+   - `disagreed` → `applyDisagreement`: pause with `UnprovenReason.ipServicesDisagree(groups)`, no
+     full probe (nothing to ask about the country until the address is known), the remembered
+     reading is left alone;
+   - `agreed` equal to the address of the remembered **complete** reading → `carryOver`: the reading
+     moves to the new fingerprint, the decision is made from it, ipinfo is not asked;
+   - `agreed` but new → `applyAddressChanged` (targets pause at once, «Адрес сменился», trigger
+     `addressChanged`) and the full probe follows;
+   - `insufficient`, no remembered reading or an incomplete one (no confirmed country) → the full probe,
+     ipinfo being the address source.
+   After the full probe, services that had agreed on A while ipinfo named B ≠ A are a disagreement too
+   (`ipinfo` is its own group; B is not remembered; a pause that began as «Адрес сменился» changes its
+   reason, the countdown is kept). Disagreement, new address and silence mark the path as answered
+   (`answeredPath`), so the 1 s tick does not announce a loss again and the next ask is by schedule.
+   The decision record: `decisions/ip-address-services.md`. The whole check is one flight and one
+   check-journal record per attempt (the address traces stand first in the probe's record);
+   `onCheckFinished` stamps the end of the whole attempt, which is what `weto check` waits for.
+   The full probe, `GeoProbe.probe()`: Keychain token → ipinfo Lite (`v4.api.ipinfo.io`),
    `IPAddress.isValid` on the returned address *before* it goes into a URL, then confirmation
    from either interchangeable confirmer (`get.geojs.io`, `free.freeipapi.com` — a refusal puts
    that one on a 300 s cooldown and the other is asked), and that confirmation is served from the
@@ -75,9 +99,14 @@ turns a decision into one of six phases and either keeps targets running, pauses
    which `decide` reports as `.unproven(.addressChanged)` with no tolerance: it pauses on this
    first probe like any other unproven answer. The same-address match is accepted on any
    fingerprint — the same address is the same exit — and the established verdict is then
-   re-keyed to the new fingerprint with the old reading. An `unproven` answer to a pause opened
+   re-keyed to the new fingerprint with the old reading. Since the address services, `.degraded`
+   needs the services to be silent (`insufficient`) *and* ipinfo to name the address of the
+   remembered complete reading; «services agreed on a new address, ipinfo silent» is the
+   different-address case. An `unproven` answer to a pause opened
    by the loss only renames its reason (the phase and every record of the episode,
-   `GuardVM.nameWaitingPauseReason`), keeping `since`. The decision (`safe` / `unproven(reason)` /
+   `GuardVM.nameWaitingPauseReason`), keeping `since` — and so does a pause opened by
+   «Адрес сменился» when the full probe turns it into `ipServicesDisagree`; no other reason
+   replaces «Адрес сменился». The decision (`safe` / `unproven(reason)` /
    `kill(evidence)`) becomes a `GuardInput` (`.verdict`, `.reassessment`, `.evidence`,
    `.verdictLost`, `.tick` or `.disarmed`) fed to `GuardMachine.apply(_:at:)` — a pure function,
    pinned by the shared golden fixture `shared/fixtures/guard-transitions.json` and run by both
@@ -150,7 +179,8 @@ turns a decision into one of six phases and either keeps targets running, pauses
     `CheckEvent(trigger: .startupRecovery, outcome: .ledgerUnreadable)` to the check-journal,
     since the kill-journal has no way to record an unmet obligation that killed nothing.
 
-Files: `macos/Sources/WetoSystem/NetworkEventSource.swift`, `macos/Sources/WetoShared/GuardVM.swift`,
+Files: `macos/Sources/WetoCore/AddressCheck.swift`, `macos/Sources/WetoCore/IPService.swift`,
+`macos/Sources/WetoSystem/IPChecker.swift`, `macos/Sources/WetoSystem/NetworkEventSource.swift`, `macos/Sources/WetoShared/GuardVM.swift`,
 `macos/Sources/WetoShared/GuardController.swift`, `macos/Sources/WetoCore/GuardPolicy.swift`,
 `macos/Sources/WetoCore/GuardMachine.swift`, `macos/Sources/WetoCore/PausePlan.swift`,
 `macos/Sources/WetoCore/Model/NetworkSnapshot.swift`, `macos/Sources/WetoSystem/GeoProbe.swift`,
@@ -196,19 +226,31 @@ Module doc: `modules/update-kit.md`.
    (connection error handler / daemon reply) into one. A `nil` result means «no daemon»: the
    message is shown and the release page is opened through `UpdateController.validatedReleaseURL`
    (https + host `github.com` only).
-5. **Authorize.** `UpdaterHelperService.listener` accepts a connection only if
-   `ClientAuthorization.isAuthorized(pid:)` matches the client executable path against
-   `configuration.clientExecutablePaths` (dev-build suffixes compile in `DEBUG` only).
-   No Developer ID exists, so there is no team-id requirement to check.
-6. **Re-check under root.** `HelperUpdateFlow.start` guards a single install with
-   `HelperInstallState.begin()` and reads the version from the installed app's `Info.plist`.
+5. **Authorize.** `UpdaterHelperService.listener` asks `ClientAuthorization.decide()`: it reads the
+   cdhash pinned in `/var/db/weto/client-cdhash` (root 0600, written by `postinstall` and by the
+   daemon after its own install) and sets `connection.setCodeSigningRequirement("cdhash H\"…\"")` —
+   a check by the connection's audit token, not by pid or path. No pin, or one that fails
+   `TrustedPath` — the connection is refused; dev-build path suffixes exist in `DEBUG` only.
+   No Developer ID exists, so there is no team-id requirement to check; the app is signed with
+   hardened runtime so a library cannot be injected into the pinned binary.
+6. **Re-check under root, verify, then install.** `HelperUpdateFlow.start` guards a single install
+   with `HelperInstallState.begin()` and reads the version from the installed app's `Info.plist`.
    An unreadable or empty version aborts right there ("Не удалось прочитать версию
    установленного приложения") — degrading to `"0.0.0"` would make every release look newer and
-   let root install on no basis. Then `ReleaseChecker` runs the daemon's own query, the client
-   gets `nil` (= started) immediately, and only then `PackageDownloader` downloads: it requires
-   `ReleasePackageURL.isTrusted`, stores into `/var/db/weto/updates` (dir 0700, pkg 0600 — never
-   `/tmp`, where the package could be swapped between download and install) and `PackageInstaller`
-   runs `/usr/sbin/installer -pkg … -target /`; the package is deleted regardless of outcome.
+   let root install on no basis. Then `ReleaseChecker` runs the daemon's own query and
+   `verifyRelease` fetches `SHA256SUMS` and `SHA256SUMS.sig` of the same release
+   (`ReleaseAssetFetcher`), checks the Ed25519 signature with the key from the configuration and
+   takes the sum of the asset named from the tag's version (`Weto-<v>.pkg`). Only a verified
+   release gets `nil` (= started) as the reply; a refusal ends in «Обновление не прошло проверку
+   подписи: …». Then `PackageDownloader` downloads: the first URL must be this repository's
+   `github.com/…/releases/download/…` (`ReleasePackageURL.isTrusted`, redirects only to the
+   delivery hosts), into `/var/db/weto/updates/update.pkg` (dir 0700, pkg 0600, both `lstat`-checked
+   — never `/tmp`, where the package could be swapped between download and install); the sum of
+   the file must equal the signed one (else the file is deleted and the failure recorded), and
+   `PackageInstaller` runs `/usr/sbin/installer -pkg … -target /`; the package is deleted
+   regardless of outcome. Last, the daemon pins the cdhash of the new app.
+   (`decisions/release-signing-without-team-id.md`; the same algorithm in Linux `weto-update` and
+   Windows `weto-ffi/src/update.rs`.)
 7. **Progress comes back by polling.** Because the reply was sent before the download, both the
    progress and a failure have to be read separately. The daemon keeps phase, fraction and
    failure text in `HelperInstallState`; the app polls `installState` every 0.4 s while the
@@ -216,10 +258,13 @@ Module doc: `modules/update-kit.md`.
    fraction is real while downloading and honestly indeterminate during `installer`, which
    reports nothing. Silence from the daemon changes nothing (it is neither success nor failure),
    and an unknown phase code reads as "installing" so an older daemon cannot look finished.
-8. **The installer removes both callers.** The new package's `preinstall` does
-   `launchctl bootout system/com.weto.helper` and `killall WetoMenuBar` — the daemon kills
-   itself and the app in the middle of its own install, which is why the progress normally never
-   reaches a success state. `postinstall` bootstraps both again, and the app's launch agent has
+8. **The installer removes the app, and the daemon is restarted at the end.** The new package's
+   `preinstall` does `killall WetoMenuBar` (and boots out the user agent) — the app dies in the
+   middle of the install, which is why the progress normally never reaches a success state. It no
+   longer unloads the daemon: `installer` is the daemon's child, and unloading it killed the
+   install and, on any later failure, left the app without an updater. `postinstall` restarts the
+   daemon last (a `trap … EXIT` bootstraps it if the script failed earlier; its plist has
+   `AbandonProcessGroup` so the installer survives the restart), and the app's launch agent has
    `KeepAlive`, so launchd brings the app back — this is what makes silent auto-install viable.
 
 Files: `macos/Packages/UpdateKit/Sources/UpdateKit/UpdateController.swift`, `HelperUpdateInstaller.swift`,
@@ -227,6 +272,8 @@ Files: `macos/Packages/UpdateKit/Sources/UpdateKit/UpdateController.swift`, `Hel
 `UpdateDialogModel.swift`, `ReleasePackageURL.swift`,
 `macos/Packages/UpdateKit/Sources/UpdateKitUI/UpdateWindowPresenter.swift`, `UpdateDialogView.swift`,
 `macos/Packages/UpdateKit/Sources/UpdateKitXPC/`, `macos/Packages/UpdateKit/Sources/UpdateKitHelper/`,
+`macos/Packages/UpdateKit/Sources/UpdateKitSignature/ReleaseVerifier.swift`,
+`macos/Packages/UpdateKit/Sources/UpdateKit/UninstallAuthorization.swift`,
 `macos/Sources/WetoCore/WetoUpdate.swift`, `macos/Sources/WetoShared/WetoUpdateTheme.swift`,
 `macos/Sources/WetoHelper/main.swift`, `macos/scripts/preinstall`, `macos/scripts/postinstall`.
 
@@ -237,22 +284,29 @@ it had no callers while being executed by a root process.
 
 ### Install and autostart: PKG → launchd → running copy
 
-1. **Payload** (`macos/scripts/build.sh`): `Applications/Weto.app`,
-   `Library/PrivilegedHelperTools/com.weto.helper`,
-   `Library/LaunchDaemons/com.weto.helper.plist`. The user agent plist is *not* packaged.
+1. **Payload** (`macos/scripts/build.sh`): `Applications/Weto.app` (signed ad-hoc with hardened
+   runtime — `build.sh` fails without it) and `Library/PrivilegedHelperTools/com.weto.helper`.
+   Neither the user agent plist nor the daemon's LaunchDaemon plist is packaged: `postinstall`
+   writes both, only when the content changed.
    A component plist pins `BundleIsRelocatable=false`, and the build verifies it by expanding
    the component pkg — otherwise Installer would drop the app next to an older copy.
 2. **`macos/scripts/preinstall`** (`set -u`, best effort): boots out `gui/<uid>/com.weto.app` for the
    console user, removes both `~/Library/LaunchAgents/com.weto.app.plist` and the legacy
-   `/Library/LaunchAgents` one, boots out `system/com.weto.helper` (required before the binary
-   is replaced), `killall WetoMenuBar`.
-3. **`macos/scripts/postinstall`** (`set -euo pipefail` — every failure aborts the install loudly):
+   `/Library/LaunchAgents` one, `killall WetoMenuBar`. The daemon is **not** unloaded.
+3. **`macos/scripts/postinstall`** (`set -euo pipefail` — every failure aborts the install loudly,
+   and `trap … EXIT` loads the daemon if it is not loaded):
    requires `/Applications/Weto.app/Contents/MacOS/WetoMenuBar` to be executable; resolves the
    console user from `stat -f '%Su' /dev/console` and the home directory from
    `dscl … NFSHomeDirectory` (never assembled as `/Users/<name>`); writes the agent plist
-   (`Program` = that binary, `RunAtLoad`, `KeepAlive`), `chown` to the console user, 644;
-   drops the legacy system agent; `launchctl asuser <uid> bootstrap gui/<uid>`; then
-   `chown root:wheel` + `launchctl bootstrap system` for the daemon plist.
+   (`Program` = that binary, `RunAtLoad`, `KeepAlive`) **as the user** — `launchctl asuser <uid>
+   sudo -u <user>`, a temp file in the same directory and `mv`; root writes nothing under `$HOME`
+   and runs no `chown` over its paths, because the user controls them (a link there would be a
+   privilege escalation); drops the legacy system agent; `launchctl asuser <uid> bootstrap
+   gui/<uid>`; then writes the daemon plist (with `AbandonProcessGroup`), pins the cdhash of the
+   installed app (`codesign -d --verbose=4` → `CDHash=`, 40 hex or the script fails) into
+   `/var/db/weto/client-cdhash` (dir 0700, file 0600, root), registers the right
+   `com.weto.helper.uninstall` (`security authorizationdb write … authenticate-admin`; failing is a
+   warning) and restarts the daemon last (`bootout`, then up to three `bootstrap` attempts).
 4. **The copy launchd starts.** `AppDelegate.applicationDidFinishLaunching` claims the
    `com.weto.app.singleton` CFMessagePort (a second copy terminates itself), sets the
    `.accessory` activation policy, calls `disableAutomaticTermination` /

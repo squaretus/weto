@@ -46,11 +46,29 @@ fi
 
 # Подпись ad-hoc: Developer ID и нотаризация недоступны осознанно (см. README),
 # но отказ самой подписи скрывать нельзя — иначе на выходе битый бандл.
-if ! codesign --force --sign - --deep "$OUT/_app/Weto.app"; then
+#
+# `--options runtime` — hardened runtime: демон принимает XPC-соединение по cdhash
+# приложения, и без этого флага `DYLD_INSERT_LIBRARIES` внедрял бы чужой код
+# в процесс с «разрешённым» хэшем и обходил проверку.
+#
+# `--entitlements`: с hardened runtime Apple Events приложения без entitlement отклоняются
+# (-1743), а возврат цели в Terminal.app и iTerm2 идёт через `osascript`.
+if ! codesign --force --sign - --deep --options runtime \
+              --entitlements Resources/Weto.entitlements "$OUT/_app/Weto.app"; then
     echo "✗ ad-hoc подпись Weto.app не удалась" >&2
     exit 1
 fi
-echo "  подпись: ad-hoc (без Developer ID и нотаризации)"
+SIGNATURE_INFO="$(codesign -dv --verbose=4 "$OUT/_app/Weto.app" 2>&1)"
+if ! grep -q 'flags=0x[0-9a-f]*(.*runtime' <<< "$SIGNATURE_INFO"; then
+    echo "✗ Weto.app подписан без hardened runtime — проверка клиента демона обходится внедрением библиотеки" >&2
+    exit 1
+fi
+if ! codesign -d --entitlements - --xml "$OUT/_app/Weto.app" 2>/dev/null \
+        | grep -q 'com.apple.security.automation.apple-events'; then
+    echo "✗ Weto.app подписан без entitlement Apple Events — возврат цели в терминал не сработает" >&2
+    exit 1
+fi
+echo "  подпись: ad-hoc, hardened runtime, Apple Events (без Developer ID и нотаризации)"
 
 ROOT="$OUT/_pkg-root"
 SCRIPTS="$OUT/_pkg-scripts"

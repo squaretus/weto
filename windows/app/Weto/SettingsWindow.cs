@@ -1,9 +1,10 @@
 // Окно настроек — порт окна macOS (docs/design-system.md, «Окно»): сегменты
 // «Настройки» / «Журнал», под ними карточки вкладки и подвал.
 //
-// Вкладка «Настройки»: Цели → Сеть и гео → Чёрный список → Белый список →
-// Внешний вид → Обслуживание. Каждое действие — команда моста; отказ моста
-// (повтор цели, неверная запись списка) показывается под полем его же текстом.
+// Вкладка «Настройки»: Цели → Сеть и гео → Сервисы адреса (SettingsWindow.IpServices.cs)
+// → Чёрный список → Белый список → Внешний вид → Обслуживание. Каждое действие —
+// команда моста; отказ моста (повтор цели, неверная запись списка) показывается
+// под полем его же текстом.
 // Тумблера охраны нет: kill switch включён всегда, пока приложение запущено.
 using System;
 using System.Collections.Generic;
@@ -15,7 +16,7 @@ using static Weto.Ui.Components;
 
 namespace Weto;
 
-public sealed class SettingsWindow : Window
+public sealed partial class SettingsWindow : Window
 {
     private enum Tab
     {
@@ -98,6 +99,7 @@ public sealed class SettingsWindow : Window
         {
             panel.Children.Add(TargetsCard(settings));
             panel.Children.Add(NetworkCard(settings));
+            panel.Children.Add(IpServicesCard(settings));
             panel.Children.Add(GeoCard("Чёрный список", settings.Blocked, "blocked", settings.Hints.Geo));
             panel.Children.Add(GeoCard("Белый список", settings.Allowed, "allowed", settings.Hints.Geo));
             panel.Children.Add(AppearanceCard(settings));
@@ -469,10 +471,11 @@ public sealed class SettingsWindow : Window
     /// </summary>
     public void Tick(TickView tick)
     {
-        if (_tab != Tab.Settings || _counts.Count == 0)
+        if (_tab != Tab.Settings)
         {
             return;
         }
+        ShowServiceAddresses(tick.IpServices);
         foreach (var target in tick.Running)
         {
             if (_counts.TryGetValue(target.Entry, out var count))

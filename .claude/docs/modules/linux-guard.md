@@ -14,6 +14,7 @@ also the guard of the upcoming Windows build and must compile there; see "Shared
 | `weto-core` | `process.rs` | target matching, descendant walk — port of `ProcessMatcher`/`ProcessTree` |
 | `weto-core` | `geo.rs` | readings, failures, `GeoProbeReport`, response parsing; `GeoFailure` mirrors macOS codes and texts (`from_transport(-1200)` → `TlsFailed`), though `weto-sys::translate_transport` never emits `-1200`: ureq TLS errors arrive as `Io`/`ConnectionFailed` and read «сервис недоступен» |
 | `weto-core` | `ip.rs` | address validation and CIDR |
+| `weto-core` | `ip_service.rs` | port of `AddressCheck` + `IPService`: `IpService`/`IpServiceHeader`, `AddressCheck` and `AddressAgreement` (the rule: 1 must answer, 2 both equal, 3+ two equal and none different; silence is `Insufficient`), `ipinfo_disagreement`, `test_verdict`, `answer_from_reply`/`trace_of`, `normalize_ip_services` (repair on load), `HeaderSecrets` (the shape of the protected record), the shared texts (`CONSENT_HINT`, `URL_HINT`, `LAST_ACTIVE_TEXT`, …). The only copy of the rule on the Rust side — also the Windows bridge's |
 | `weto-core` | `guard_machine.rs` | `GuardMachine` — the pure reducer: six phases, `GuardEffect`, the pause ceiling as a parameter (`set_pause_ceiling`) |
 | `weto-core` | `pause_ceiling.rs` | `PauseCeiling` (1/2/5/10 min, default 1 min, unknown → 1 min), `duration_text`, `countdown_text` — port of macOS `PauseCeiling` and `WetoPauseBadge.remainingText`; `countdown_until(deadline, now)` (seconds rounded up, no deadline → «пауза») — one for the GTK badge and the Windows status model |
 | `weto-core` | `path_text.rs` | paths as text for both systems: `file_name` (by `/` or `\`), `program_stem` (without `.exe`), `is_absolute` (`/…`, `C:\…`, `C:/…`, `\\server`), `same_path` (case-insensitive on Windows only), `names_program` (Windows only: a bare name matches by program stem), `same_program_across_versions` (both systems: the same file name under a directory that differs only by its dotted version run); used by process matching, pause-plan shell names, `target_fallback_name`, `RuleCache`, the controller and `locate_with_launch_paths` |
@@ -25,6 +26,8 @@ also the guard of the upcoming Windows build and must compile there; see "Shared
 | `weto-sys` | `process_registry.rs` | `/proc` reader with a swappable root; process group, tty foreground group, controlling tty (`tty_nr` → `terminal_device`), `T` state |
 | `weto-sys` | `process_signaler.rs` | `SIGSTOP` / `SIGCONT` / `SIGKILL`, strictly in list order; `SignalResult::is_delivered` treats `PROCESS_GONE` as delivered (`ESRCH` on Linux, `87` `ERROR_INVALID_PARAMETER` on Windows — the Windows signaler also maps ACCESS_DENIED for an exited process to it, `modules/windows.md`). Stop must be idempotent like `SIGSTOP`: `ProcessEnforcer::pause` re-sends it every pass to a ledger entry that looks not stopped — on Windows suspension is counted, so the signaler remembers its own (`bugs/windows-target-frozen-by-stacked-suspensions.md`) |
 | `weto-sys` | `geo_probe.rs` | blocking HTTP probe over ureq; `ureq::get` builds an agent per call, so no connection pool between probes |
+| `weto-sys` | `ip_check.rs` | `IpChecking` (`check(&[IpService])` — all active services in parallel, answers in list order; `fetch` — one raw request for the add-time test and `weto ipservice test`) and `HttpIpChecker`: an agent per request with **`redirects(0)`**, so a 3xx is a refusal and a secret header never follows `Location`; 5 s timeout (`REQUEST_TIMEOUT_SECONDS`) |
+| `weto-sys` | `header_secrets.rs` | `HeaderSecretStore` over `SecretStoring`: one JSON record `{id: {header: value}}` in the file `ip-service-secrets` (0600, next to `token`). `load()` reads a broken record as empty (the guard keeps running, the header just is not sent); writes use `read()` with the error, so an unreadable record is never overwritten |
 | `weto-sys` | `terminal_mode.rs` | `TerminalModeKeeping` / `TerminalModeKeeper`: `termios` of a target's tty captured before the pause, restored after `fg`; `path_of` finds the device by the kernel's `tty_nr` encoding; `NoTerminalModes` — portable no-op, the default off Linux |
 | `weto-sys` | `terminal_return.rs` | `TerminalForegroundReturning` / `MultiplexerForegroundReturner`: ввод `fg` через tmux и GNU screen; проверки бинарника и каталога сокетов; потолок 2 с на команду; `NoForegroundReturn` — переносимая заглушка, умолчание вне Linux |
 | `weto-sys` | `background.rs` | the background track: one thread per probe, so a pass never waits for a request |
@@ -39,6 +42,7 @@ also the guard of the upcoming Windows build and must compile there; see "Shared
 | `weto-config` | `settings.rs`, `journal.rs`, `paths.rs` | TOML settings (`set_vpn_app` / `set_vpn_tunnel` clear each other, `add_target` with `TargetEntryError`, `validate_tunnel_name`), journal capped at `EPISODE_CAPACITY` (100) whole episodes and its per-episode view (`episodes`, `Episode`), XDG paths (`from_env_named(APP_DIR \| CLI_DIR)`, `status_file`, `run_lock_file`); Windows layout `from_windows_env` / `windows_under` |
 | `weto-config` | `stopped.rs` | the stopped ledger: the obligation to send `SIGCONT`, atomic on disk |
 | `weto-guard` | `controller.rs` | owns the reducer, the probe, verdict freshness and the pause bookkeeping; `new` (Linux only, `LaunchTargetResolver`) delegates to portable `with_target_resolution(…, resolver)`; tunnel status next to `vpn_app_status`, from the same pass's snapshot; `GuardSnapshot` also carries `outgoing`, `vpn_app`, `vpn_tunnel`, `probed_at` for `weto-cli`'s status file |
+| `weto-guard` | (`controller.rs`, address check) | the same flow as `GuardController.performCheck` on macOS: `with_ip_checker(Box<dyn IpChecking>)` (`runtime::system_ip_checker(paths)` builds the real one), address check first, the full probe only for a new address / incomplete reading / no agreement; `mark_answered(revision, fingerprint)` is `answeredPath`. Same texts and the same journal rules; tests in `weto-guard/tests/ip_services.rs` |
 | `weto-guard` | `enforcer.rs` | one `/proc` walk per pass: pause, resume, terminate, the ledger, terminal modes (`restore_terminal_modes`) |
 | `weto-guard` | `runtime.rs` | the guard loop and its journal writers, shared by `weto-app` and `weto-cli`: `JournalWriter`, `CheckWriter`, `PauseEpisodes`/`StandingEpisode`, `system_controller` and `os_version` (both Linux only), `run_guard`/`spawn_guard` (with an `after_pass` hook), `tick_interval` — moved out of the GTK crate `weto-app/src/state.rs` unchanged |
 | `weto-guard` | `shared_settings.rs` | `SharedSettings` (`edit` bumps the revision, `edit_untracked` does not) and `SettingsSource` — moved unchanged from `weto-app/src/state.rs`, because the Windows bridge holds the same object |
@@ -59,12 +63,16 @@ and mock-free.
 The five shared crates build for Windows; everything that talks to Linux is under
 `cfg(target_os = "linux")`, and so are the `rustix`, `libc` and `zbus` dependencies of `weto-sys`.
 
-- **Portable:** every boundary trait, `geo_probe`, `background`, `KernelRouteProbe`,
+- **Portable:** every boundary trait, `geo_probe`, `ip_check`, `header_secrets` (over the shared
+  `SecretStoring`; Windows supplies the Credential Manager one), `background`, `KernelRouteProbe`,
   `KernelNetworkReader::with_sources`, `target_resolver` (Linux semantics, but it compiles;
   `locate_with_launch_paths` checks `Path::is_absolute`, not a leading `/`), `NoTerminalModes`,
   `NoForegroundReturn`; in `weto-update` — checker (`with_asset_suffix` for the Windows
   `-<arch>-windows-setup.exe`), policy, scheduler, `updates` (`Updates`, `Progress`,
-  `UpdateInstalling`, footer hints), `installer::download`, `ALLOWED_HOSTS` / `is_trusted_url`; in `weto-config` — `Paths::from_windows_env`.
+  `UpdateInstalling`, footer hints), `installer::download`, `ALLOWED_HOSTS` / `is_trusted_url`, and
+  the release signature (`signature`: `verified_checksum`, `linux_archive_name`, `windows_setup_name`;
+  `installer::signed_checksum` / `verify_downloaded` / `names_the_asset`) — the Windows installer
+  uses the same functions; in `weto-config` — `Paths::from_windows_env`.
 - **Linux only:** `ProcRegistry`, `ProcessSignaler`, `FileSecretStore`, `NetlinkEventSource`,
   `DesktopNotifier`, `session_bus`, `DesktopTerminalActivator`, `TerminalModeKeeper`,
   `MultiplexerForegroundReturner`, `KernelInterfaces`, `KernelNetworkReader::new`/`with_probe`;
@@ -141,8 +149,9 @@ missing from it is a bug, not a platform trait.
 | «Автозапуск указывает на другую копию…» in Maintenance | no such line | the autostart entry always names the one launcher path, `~/.local/bin/weto` (`Paths::launcher`), so there is no other copy to point at |
 | update window as `UpdateDialogView` | the same window minus the daemon texts and the «release has no package» case, plus three behaviour differences | listed under "Self-update" |
 
-The settings window is the same six cards in the same order (`Цели`, `Сеть и гео`,
-`Чёрный список`, `Белый список`, `Внешний вид`, `Обслуживание`) plus the same footer (github link,
+The settings window is the same seven cards in the same order (`Цели`, `Сеть и гео`,
+`Сервисы адреса`, `Чёрный список`, `Белый список`, `Внешний вид`, `Обслуживание`) plus the same
+footer (github link,
 version, update tile); the «Журнал» tab shows the latest 20 episodes (one row per `episode_id`,
 `weto_config::journal::episodes`) with «Показаны последние 20 из N
 — выгрузите журнал целиком» when there are more. The status window, top to bottom:
@@ -150,7 +159,10 @@ version, update tile); the «Журнал» tab shows the latest 20 episodes (on
 1. shield, title, «Проверить сейчас» (a spinner in its place while a probe flies), settings;
 2. the three explanation lines — what weto did, why, what next — hidden in `Disabled` and
    `Protected` (`presentation::should_explain`);
-3. the geo readout, selectable;
+3. the geo readout, selectable — built with the address check in hand (`presentation::status_lines`):
+   `IP`, who named it (and who was silent), the two countries, `Проверено`; on a disagreement one
+   line per address, the later ones with an **empty key** (`data_row` renders no key and no «:» for
+   it); a probe report older than the address check is not read as an answer to it;
 4. the red permission-failure line while the kernel refuses a signal to a target — «Не удалось
    приостановить/возобновить/завершить процессы [pid] — недостаточно прав»
    (`GuardSnapshot::permission_failure`), gone once the targets run again;
@@ -373,11 +385,31 @@ Everything the policy decides is shared. What the system dictates is not:
 - **`tty_nr` is in the kernel's encoding, not glibc's.** `terminal_mode::kernel_device_numbers`
   decodes `new_encode_dev` (minor above 255 lives in the upper bits) before matching `st_rdev`
   of `/dev/pts/*`, then `/dev/tty*`; comparing the raw numbers misses every pty with a large minor.
+- **The address check is identical to macOS** (agreement rule, disagreement pause with the ipinfo group,
+  replacement of the «Адрес сменился» reason, `answered` mark, trigger `addressChanged`, https only,
+  no redirects, the fixtures `guard-transitions.json` v5 and `journal-export.json` v8 / schemaVersion 5):
+  [decisions/ip-address-services](../decisions/ip-address-services.md).
 - **The confirmation cache, the cooldown and the reference-address fallback are identical to
-  macOS**, down to the 60 s / 15 min ceilings and the 300 s `CONFIRMATION_COOLDOWN`: the freeipapi
+  macOS** (they now belong to the *full* probe, which runs rarely), down to the 60 s / 15 min ceilings and the 300 s `CONFIRMATION_COOLDOWN`: the freeipapi
   quota counts per exit address and is shared with everyone else on that node, so its 429 must
   neither kill targets nor be spent again right away. The two confirmers are substitutes here too,
   and `GeoServiceTrace::COOLING_DOWN` is the same text as on macOS.
+- **The address services card is a port, with two Linux-only mechanics.** `weto-app/src/ip_services_card.rs`
+  repeats `IPServicesCard` (list with switch and trash, «Согласие», «URL + Проверить», «Поле JSON»,
+  headers with a lock toggle, raw answer, verdict, «Сохранить» only after an acceptable check);
+  the form expands inside the card (variant A of the mock-up). The request is blocking (`ureq`),
+  so the add-time test runs on the GIO pool and the answer returns to the main loop — the window
+  does not freeze for the 5 s timeout. Handlers hold the card weakly (its widgets hold the handlers);
+  the one strong reference is the window tick. List invariants live in `Settings`
+  (`add_ip_service`, `set_ip_service_enabled`, `remove_ip_service`, `normalize_ip_services` on load,
+  `active_ip_services` falls back to the built-in when a hand-edited file has none active); the card
+  only calls them. Secret values go to `HeaderSecretStore` and never into `config.toml`.
+  Components added to `weto-ui` for it: `response_block(body, highlight)` (Pango markup, colours
+  taken from two invisible probe labels so they stay in the CSS, 120 px then scroll; the body is
+  escaped — it comes from a foreign server), `note(text, NoteTone::{Ok,Warn,Bad})`,
+  `warn_data_value`, `text_link_button`, `icon_toggle` (a `ToggleButton` styled as `icon_button`),
+  `icon_button_gap` (an invisible spacer of exactly an `icon_button`'s width, so rows without a
+  trash button stay on the same verticals) and an empty key in `data_row`.
 - **Both geo lists share one builder and one storage path.** `geo_list_card(state, kind, title)` is
   called twice, and `Settings::entries/add_entry/remove_entry` take a `GeoListKind`; the
   `…_blocked_entry` / `…_allowed_entry` functions only delegate. Same shape as macOS, and for the
@@ -517,8 +549,13 @@ points at the new version.
 - **No root anywhere** (in the GUI app; the terminal version runs from root by design —
   `decisions/whole-machine-guard-from-root.md`): not for installing, updating, killing targets or reading routes.
   There is no privileged helper in the Linux build at all. Download protection is the same
-  as on macOS — https plus the GitHub delivery host list; neither platform has a signature,
-  and splitting them over that would be a decision without a reason.
+  as on macOS — https plus the GitHub delivery host list **and the release signature**
+  (`weto-update/src/signature.rs`): Ed25519 over `SHA256SUMS` (`ring`), the asset name built from
+  the version (`linux_archive_name`, `names_the_asset`), `signed_checksum` before the download and
+  `verify_downloaded` after it; texts «Обновление не прошло проверку подписи: …». The key is the
+  constant `RELEASE_PUBLIC_KEY`, kept equal to `shared/release/signing-public-key.txt` by a test;
+  `shared/fixtures/release-signature.json` is run here (`tests/release_signature.rs`) and on macOS.
+  [decisions/release-signing-without-team-id](../decisions/release-signing-without-team-id.md).
 
 ## Divergence control
 
@@ -544,6 +581,12 @@ the action and the choice of ancestor (`weto-sys/tests/notifications.rs`, `tests
 Everything that cannot be faked — a real WireGuard tunnel, the look of the tray icon, a window
 actually coming to the front — is covered by the checklists in `linux/docs/manual-check.md`
 and `linux/docs/manual-ui-check.md`.
+
+Address services and signature: `weto-guard/tests/ip_services.rs` (agreement, pause and «Помехи» paths,
+the ipinfo group, `answered` mark), `weto-sys/tests/ip_check.rs` (local server: redirects, secret
+headers, field path, IPv6), `weto-config/tests/ip_services.rs` and `export_fixture.rs`,
+`weto-ui/tests/address_services.rs`, `weto-app/tests/ip_services_card.rs` and `popup_readout.rs`,
+`weto-cli/tests/ipservice.rs`, `weto-update/tests/{installer,release_signature}.rs`.
 
 Возврат в терминал: `weto-core/tests/terminal_return.rs` (цикл), `weto-guard/tests/pause.rs` (с записывающим
 `TerminalForegroundReturning`, `GuardController::with_terminal_returner`), `weto-ui/tests/pill_row.rs`

@@ -167,6 +167,11 @@
     font-feature-settings: "tnum";
 }
 
+/* «Нет ответа» у сервиса адреса. Два класса — чтобы решал не порядок правил. */
+.weto-data-value.warn {
+    color: rgb(242, 181, 68);
+}
+
 /* --- Сегменты ----------------------------------------------------------- */
 
 .weto-segments {
@@ -280,6 +285,32 @@
     padding: 3px;
     min-height: 0;
     min-width: 0;
+}
+
+/* Включённая иконка-переключатель (замок секретного заголовка) — акцентом. */
+.weto-icon-button:checked {
+    color: rgb(139, 123, 255);
+}
+
+/* Действие-ссылка внутри карточки. */
+.weto-text-link {
+    font-size: 13px;
+    font-weight: 500;
+    color: rgb(139, 123, 255);
+    background: none;
+    border: none;
+    box-shadow: none;
+    padding: 0;
+    min-height: 0;
+}
+
+.weto-text-link:hover {
+    text-decoration: underline;
+}
+
+.weto-text-link:focus-visible {
+    outline: 2px solid rgb(139, 123, 255);
+    outline-offset: 1px;
 }
 
 .weto-tile-button {
@@ -563,6 +594,44 @@ popover.weto-hint-popover > arrow {
     color: rgba(244, 242, 251, 0.4);
     font-feature-settings: "tnum";
 }
+
+/* --- Ответ сервиса адреса ----------------------------------------------- */
+
+/* Сырой ответ: подложка `sunk`, моноширинный шрифт данных, цвет `dim`. Подложку
+   и рамку держит прокручиваемая область, поля — сама подпись, иначе прокрутка
+   упиралась бы в край рамки. */
+.weto-response {
+    background-color: rgb(42, 40, 51);
+    border: 1px solid rgba(0, 0, 0, 0);
+    border-radius: 11px;
+}
+
+.weto-response-text {
+    font-family: monospace;
+    font-size: 12px;
+    color: rgba(244, 242, 251, 0.66);
+    padding: 9px 11px;
+}
+
+/* Зонды цвета выделения найденного адреса: Pango не знает CSS, поэтому
+   компонент читает значения отсюда. Сами они не рисуются. */
+.weto-response-ink {
+    color: rgb(244, 242, 251);
+}
+
+.weto-response-mark {
+    color: alpha(rgb(139, 123, 255), 0.28);
+}
+
+/* Вывод проверки сервиса. Два класса у тона — чтобы решал не порядок правил. */
+.weto-note {
+    font-size: 12px;
+    font-weight: 500;
+}
+
+.weto-note.ok { color: rgb(70, 208, 155); }
+.weto-note.warn { color: rgb(242, 181, 68); }
+.weto-note.bad { color: rgb(255, 107, 129); }
 
 /* --- Баннер ------------------------------------------------------------- */
 

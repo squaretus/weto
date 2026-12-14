@@ -32,8 +32,16 @@ public protocol UpdateInstalling: Sendable {
 
 /// Снятие демона при полном удалении приложения.
 public protocol HelperUninstalling: Sendable {
+    /// Подтверждение администратора: системное окно с паролем, блокирует до ответа
+    /// пользователя. Запрашивается до того, как удалено хоть что-то: отказ оставляет
+    /// приложение целым.
+    func authorizeUninstall() -> Result<UninstallAuthorization, UninstallAuthorizationFailure>
+
     /// `nil` — демон снят или его и не было; строка — что именно не удалось.
-    func uninstallHelper(completion: @escaping @Sendable (String?) -> Void)
+    func uninstallHelper(
+        authorization: UninstallAuthorization,
+        completion: @escaping @Sendable (String?) -> Void
+    )
 }
 
 /// Хранилище решений пользователя. Живёт на главном акторе вместе с контроллером.

@@ -20,6 +20,9 @@ impl UnprovenReason {
             UnprovenReason::AddressChanged { observed } => {
                 format!("Адрес сменился на {observed}, страна не проверена")
             }
+            UnprovenReason::IpServicesDisagree { groups } => {
+                crate::ip_service::disagreement_text(groups)
+            }
             UnprovenReason::ConfirmationUnavailable => {
                 "Подтверждающие сервисы недоступны".to_string()
             }
@@ -124,14 +127,18 @@ pub fn explanation(phase: &GuardPhase) -> StatusExplanation {
             evidence: exit_description(reading),
             next: "Дальше ничего делать не нужно".to_string(),
         },
-        // Это ответ, а не тишина: резервный сервис назвал прежний адрес.
-        // Считать тут нечего — отсчёта неудачных проб у охраны больше нет.
-        GuardPhase::Interference { reading, reason } => StatusExplanation {
+        // Это ответ, а не тишина: сервисы адреса не дали согласия, а ipinfo назвал
+        // прежний адрес. Считать тут нечего — отсчёта неудачных проб у охраны нет.
+        // Причина фазы (`reason`) в текст не идёт: она остаётся полем формата.
+        GuardPhase::Interference { reading, .. } => StatusExplanation {
             title: phase.title().to_string(),
             action: "Цели работают".to_string(),
-            evidence: reason.display_text(),
+            evidence: format!(
+                "Сервисы адреса не ответили, ipinfo назвал прежний адрес {}",
+                reading.ip
+            ),
             next: format!(
-                "Адрес {} доказанно тот же — жду восстановления ipinfo",
+                "Адрес {} доказанно тот же — жду ответа сервисов адреса",
                 reading.ip
             ),
         },
@@ -269,6 +276,149 @@ pub fn status_lines(report: &crate::geo::GeoProbeReport, checked_at: &str) -> Ve
         value: checked_at.to_string(),
     });
     lines
+}
+
+/// Показания, когда адрес проверяют сервисы адреса, а ipinfo со страной спрашивается
+/// лишь по нужде: адрес и кто его назвал — из последней проверки, страна — из
+/// последней полной пробы (она та же, пока адрес не менялся).
+///
+/// Время — последней проверки адреса, а не полной пробы. При расхождении строка
+/// на адрес: первая с ключом `IP`, следующие с пустым ключом — рендер без ключа.
+pub fn address_status_lines(
+    report: Option<&crate::geo::GeoProbeReport>,
+    check: &crate::ip_service::AddressCheck,
+    checked_at: &str,
+) -> Vec<StatusLine> {
+    use crate::ip_service::{not_answered, AddressOutcome};
+
+    let mut lines = Vec::new();
+    let silent = check.silent();
+    let silent_text = (!silent.is_empty())
+        .then(|| format!("{} {}", silent.join(", "), not_answered(silent.len())));
+
+    // Сервисы согласились на один адрес, а ipinfo назвал другой: расхождение,
+    // и ipinfo в нём — отдельная группа. Страна ipinfo про не тот адрес молчит.
+    let ipinfo_address = report
+        .filter(|report| matches!(report.ipinfo, crate::geo::SourceOutcome::Answered(_)))
+        .and_then(|report| report.ip.as_deref());
+    if let Some(groups) = crate::ip_service::ipinfo_disagreement(check, ipinfo_address) {
+        lines.extend(address_group_rows(&groups));
+        lines.push(StatusLine {
+            key: "Проверено".to_string(),
+            value: checked_at.to_string(),
+        });
+        return lines;
+    }
+
+    match check.outcome() {
+        AddressOutcome::Agreed(address) => {
+            lines.push(StatusLine {
+                key: "IP".to_string(),
+                value: address,
+            });
+            let answered: Vec<&str> = check
+                .answers
+                .iter()
+                .filter(|answer| answer.result.is_ok())
+                .map(|answer| answer.name.as_str())
+                .collect();
+            let mut value = answered.join(", ");
+            if let Some(silent_text) = silent_text {
+                value = format!("{value}; {silent_text}");
+            }
+            lines.push(StatusLine {
+                key: "Адрес".to_string(),
+                value,
+            });
+            lines.extend(report_rows(report));
+        }
+        AddressOutcome::Disagreed(groups) => {
+            lines.extend(address_group_rows(&groups));
+            lines.push(StatusLine {
+                key: "ipinfo".to_string(),
+                value: report
+                    .map(|report| outcome_text(&report.ipinfo))
+                    .unwrap_or_else(|| MISSING_VALUE.to_string()),
+            });
+        }
+        AddressOutcome::Insufficient => {
+            if let Some(report) = report {
+                if let (Some(ip), crate::geo::SourceOutcome::Answered(_)) =
+                    (&report.ip, &report.ipinfo)
+                {
+                    lines.push(StatusLine {
+                        key: "IP".to_string(),
+                        value: format!("{ip} — ipinfo"),
+                    });
+                }
+            }
+            lines.push(StatusLine {
+                key: "Адрес".to_string(),
+                value: silent_text.unwrap_or_else(|| "нет согласия".to_string()),
+            });
+            lines.extend(report_rows(report));
+        }
+    }
+
+    lines.push(StatusLine {
+        key: "Проверено".to_string(),
+        value: checked_at.to_string(),
+    });
+    lines
+}
+
+/// Строка на адрес: первая с ключом `IP`, следующие без ключа.
+fn address_group_rows(groups: &[crate::ip_service::AddressGroup]) -> Vec<StatusLine> {
+    groups
+        .iter()
+        .enumerate()
+        .map(|(index, group)| StatusLine {
+            key: if index == 0 { "IP" } else { "" }.to_string(),
+            value: format!("{} — {}", group.address, group.services.join(", ")),
+        })
+        .collect()
+}
+
+/// Строки ipinfo и подтверждения по последней полной пробе; про сеть — только
+/// когда проба не сложилась, как и у `status_lines`.
+fn report_rows(report: Option<&crate::geo::GeoProbeReport>) -> Vec<StatusLine> {
+    let Some(report) = report else {
+        return vec![
+            StatusLine {
+                key: "ipinfo".to_string(),
+                value: MISSING_VALUE.to_string(),
+            },
+            StatusLine {
+                key: CONFIRMATION_LABEL.to_string(),
+                value: MISSING_VALUE.to_string(),
+            },
+        ];
+    };
+    let mut rows = vec![
+        StatusLine {
+            key: "ipinfo".to_string(),
+            value: outcome_text(&report.ipinfo),
+        },
+        StatusLine {
+            key: report
+                .confirm_source
+                .map(|source| source.name().to_string())
+                .unwrap_or_else(|| CONFIRMATION_LABEL.to_string()),
+            value: outcome_text(&report.confirmation),
+        },
+    ];
+    if !report.is_fully_answered() {
+        rows.push(StatusLine {
+            key: "сеть".to_string(),
+            value: if report.has_network_path {
+                "есть"
+            } else {
+                "нет"
+            }
+            .to_string(),
+        });
+    }
+    rows
 }
 
 /// Пробы ещё не было — холодный старт или VPN не поднят.
@@ -786,11 +936,11 @@ mod tests {
         assert_eq!(text.action, "Цели работают");
         assert_eq!(
             text.evidence,
-            format!("Не удалось определить внешний адрес: {detail}")
+            "Сервисы адреса не ответили, ipinfo назвал прежний адрес 203.0.113.28"
         );
         assert_eq!(
             text.next,
-            "Адрес 203.0.113.28 доказанно тот же — жду восстановления ipinfo"
+            "Адрес 203.0.113.28 доказанно тот же — жду ответа сервисов адреса"
         );
     }
 
@@ -986,6 +1136,135 @@ mod tests {
         assert!(lines[0].value.contains("лимит запросов"));
         assert_eq!(lines[1].value, "не запрашивалось");
         assert_eq!(lines[2].value, "нет");
+    }
+
+    fn full_report(ip: &str) -> crate::geo::GeoProbeReport {
+        crate::geo::GeoProbeReport {
+            ip: Some(ip.into()),
+            ipinfo: crate::geo::SourceOutcome::Answered("KZ".into()),
+            confirmation: crate::geo::SourceOutcome::Answered("KZ".into()),
+            confirm_source: Some(crate::geo::ConfirmSource::Freeipapi),
+            has_network_path: true,
+            checked_at: std::time::SystemTime::UNIX_EPOCH,
+            traces: Vec::new(),
+        }
+    }
+
+    fn check_of(answers: &[(&str, Option<&str>)]) -> crate::ip_service::AddressCheck {
+        crate::ip_service::AddressCheck {
+            answers: answers
+                .iter()
+                .map(|(name, address)| crate::ip_service::ServiceAnswer {
+                    name: name.to_string(),
+                    result: address.map(str::to_string).ok_or(
+                        crate::ip_service::AddressFailure::Network("таймаут запроса".into()),
+                    ),
+                })
+                .collect(),
+            traces: Vec::new(),
+            checked_at: std::time::SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    fn pairs(lines: &[StatusLine]) -> Vec<(&str, &str)> {
+        lines
+            .iter()
+            .map(|line| (line.key.as_str(), line.value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn an_agreed_address_shows_who_named_it_and_the_country_from_the_full_probe() {
+        let check = check_of(&[
+            ("geojs", Some("203.0.113.28")),
+            ("myip", Some("203.0.113.28")),
+        ]);
+        let lines = address_status_lines(Some(&full_report("203.0.113.28")), &check, "14:02:11");
+        assert_eq!(
+            pairs(&lines),
+            [
+                ("IP", "203.0.113.28"),
+                ("Адрес", "geojs, myip"),
+                ("ipinfo", "KZ"),
+                ("freeipapi", "KZ"),
+                ("Проверено", "14:02:11"),
+            ]
+        );
+    }
+
+    #[test]
+    fn silent_services_are_named_after_the_ones_that_answered() {
+        let one = check_of(&[
+            ("geojs", Some("203.0.113.28")),
+            ("myip", Some("203.0.113.28")),
+            ("ifconfig", None),
+        ]);
+        let lines = address_status_lines(Some(&full_report("203.0.113.28")), &one, "14:02:11");
+        assert_eq!(lines[1].value, "geojs, myip; ifconfig не ответил");
+
+        let two = check_of(&[
+            ("geojs", Some("203.0.113.28")),
+            ("myip", Some("203.0.113.28")),
+            ("ifconfig", None),
+            ("whoami", None),
+        ]);
+        let lines = address_status_lines(Some(&full_report("203.0.113.28")), &two, "14:02:11");
+        assert_eq!(lines[1].value, "geojs, myip; ifconfig, whoami не ответили");
+    }
+
+    #[test]
+    fn a_disagreement_lists_every_address_with_its_services() {
+        let check = check_of(&[
+            ("geojs", Some("203.0.113.28")),
+            ("myip", Some("203.0.113.28")),
+            ("ifconfig", Some("198.51.100.7")),
+        ]);
+        let lines = address_status_lines(None, &check, "14:02:11");
+        assert_eq!(
+            pairs(&lines),
+            [
+                ("IP", "203.0.113.28 — geojs, myip"),
+                ("", "198.51.100.7 — ifconfig"),
+                ("ipinfo", "—"),
+                ("Проверено", "14:02:11"),
+            ]
+        );
+    }
+
+    /// Сервисы согласились на A, а ipinfo назвал B: пауза `ipServicesDisagree`
+    /// показывает оба адреса теми же строками, что и расхождение самих сервисов, —
+    /// ipinfo отдельной группой. Страна ipinfo про чужой адрес в строки не идёт.
+    #[test]
+    fn an_ipinfo_address_that_differs_from_the_agreed_one_is_listed_as_its_own_group() {
+        let check = check_of(&[
+            ("geojs", Some("203.0.113.28")),
+            ("myip", Some("203.0.113.28")),
+        ]);
+        let lines = address_status_lines(Some(&full_report("198.51.100.7")), &check, "14:02:11");
+        assert_eq!(
+            pairs(&lines),
+            [
+                ("IP", "203.0.113.28 — geojs, myip"),
+                ("", "198.51.100.7 — ipinfo"),
+                ("Проверено", "14:02:11"),
+            ]
+        );
+    }
+
+    #[test]
+    fn insufficient_answers_with_ipinfo_naming_the_address() {
+        let check = check_of(&[("geojs", None), ("myip", None)]);
+        let lines = address_status_lines(Some(&full_report("203.0.113.28")), &check, "14:02:11");
+        assert_eq!(
+            pairs(&lines),
+            [
+                ("IP", "203.0.113.28 — ipinfo"),
+                ("Адрес", "geojs, myip не ответили"),
+                ("ipinfo", "KZ"),
+                ("freeipapi", "KZ"),
+                ("Проверено", "14:02:11"),
+            ]
+        );
     }
 
     #[test]
